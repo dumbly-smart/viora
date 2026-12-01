@@ -4,6 +4,7 @@ import app.viora.domain.AcademicDayKind
 import app.viora.domain.ExamCalendarDate
 import app.viora.domain.ExamWindow
 import app.viora.domain.SemesterSelection
+import app.viora.domain.confirmedInstructionStart
 import app.viora.domain.finalExamDates
 import app.viora.domain.kind
 import app.viora.domain.programFatCompletionMillis
@@ -41,7 +42,15 @@ class CurrentSemesterResolver(
             val calendar = calendar(savedId) ?: cachedCalendar
             val exams = exams(savedId, zone) ?: cachedExams
             val fatEnd = programFatCompletionMillis(exams, calendar, zone)
-            if (fatEnd == null || now < fatEnd) return SemesterSelection(savedId, false)
+            if (fatEnd != null && now < fatEnd) return SemesterSelection(savedId, false)
+
+            val upcomingStarted = options.take(savedIndex).asReversed().firstOrNull { option ->
+                val candidateCalendar = calendar(option.id).orEmpty()
+                val begins = semesterInstructionStart(candidateCalendar) ?: confirmedInstructionStart(option.name)
+                begins != null && !begins.isAfter(today.plusDays(1))
+            }
+            if (upcomingStarted != null) return SemesterSelection(upcomingStarted.id, true)
+            if (fatEnd == null) return SemesterSelection(savedId, false)
 
             // VTOP lists newer terms ahead of the saved term. Skip an
             // intervening term only if its FAT is already known to be over.
