@@ -174,8 +174,9 @@ class CalendarScreenTest {
 
         compose.onNodeWithText("Synthetic Course").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("University holiday").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("SAT").assertDoesNotExist()
-        compose.onNodeWithText("SUN").assertDoesNotExist()
+        listOf("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN").forEach { day ->
+            compose.onNodeWithText(day).performScrollTo().assertIsDisplayed().assertIsEnabled()
+        }
     }
 
     private fun markerState(date: LocalDate): VioraUiState {

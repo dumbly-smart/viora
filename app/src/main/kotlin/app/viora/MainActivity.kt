@@ -904,14 +904,14 @@ internal fun ScheduleScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Timeline", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.semantics { heading() })
-                    Text("Recurring weekday timetable · calendar exceptions are shown separately", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Recurring weekly timetable · calendar exceptions are shown separately", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = shareTimetableQr, enabled = state.slots.isNotEmpty() && !state.loading) { Icon(Icons.Outlined.Share, "Share timetable QR") }
             }
         }
         item {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                (DayOfWeek.MONDAY.value..DayOfWeek.FRIDAY.value).forEach { day ->
+                (DayOfWeek.MONDAY.value..DayOfWeek.SUNDAY.value).forEach { day ->
                     FilterChip(
                         selected = selectedDay == day,
                         onClick = { selectedDay = day },
