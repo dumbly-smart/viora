@@ -162,6 +162,22 @@ class CalendarScreenTest {
         assertTrue(timetableTop < exportTop)
     }
 
+    @Test
+    fun planShowsRecurringWeekdayClassesEvenOnCalendarLeaveDays() {
+        val tuesday = LocalDate.of(2026, 12, 1)
+        val start = tuesday.atTime(9, 0).atZone(ZoneId.of("Asia/Kolkata")).toInstant().toEpochMilli()
+        val state = markerState(tuesday).copy(
+            calendar = listOf(AcademicCalendarEntity("semester", "leave", tuesday.toEpochDay(), "University holiday", "Holiday", 0)),
+        )
+
+        compose.setContent { VioraTheme { ScheduleScreen(state, {}, { _, _ -> }, {}, initialDate = tuesday) } }
+
+        compose.onNodeWithText("Synthetic Course").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("University holiday").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("SAT").assertDoesNotExist()
+        compose.onNodeWithText("SUN").assertDoesNotExist()
+    }
+
     private fun markerState(date: LocalDate): VioraUiState {
         val holidayDate = date.plusDays(1)
         val dayOrderDate = date.plusDays(2)

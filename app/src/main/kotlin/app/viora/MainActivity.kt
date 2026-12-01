@@ -867,9 +867,8 @@ internal fun ScheduleScreen(
     val nowMinute = now.hour * 60 + now.minute
     var selectedDay by remember { mutableIntStateOf(today.dayOfWeek.value) }
     val selectedDate = today.plusDays(((selectedDay - today.dayOfWeek.value + 7) % 7).toLong())
-    val datedTimetable = rememberBackgroundProjection(state.activeSemester?.name, state.slots, state.calendar, state.exams) { DatedTimetable(state) }
-    val daySlots = remember(datedTimetable, selectedDate) {
-        datedTimetable?.slotsForDate(selectedDate).orEmpty().sortedBy(SlotWithCourse::startMinute)
+    val daySlots = remember(state.slots, selectedDay) {
+        state.slots.filter { it.dayOfWeek == selectedDay }.sortedBy(SlotWithCourse::startMinute)
     }
     val importedForDay = state.importedCalendarEvents
         .filter { Instant.ofEpochMilli(it.startsEpochMillis).atZone(academicZone).dayOfWeek.value == selectedDay }
@@ -905,22 +904,18 @@ internal fun ScheduleScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Timeline", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.semantics { heading() })
-                    Text(if (state.exams.isEmpty() && state.calendar.isEmpty()) "Weekly timetable · exam dates not synced" else "Your dated timetable and imported events", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Recurring weekday timetable · calendar exceptions are shown separately", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = shareTimetableQr, enabled = state.slots.isNotEmpty() && !state.loading) { Icon(Icons.Outlined.Share, "Share timetable QR") }
             }
         }
         item {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                (1..7).forEach { day ->
-                    val hasClasses = state.slots.any { it.dayOfWeek == day } || state.importedCalendarEvents.any {
-                        Instant.ofEpochMilli(it.startsEpochMillis).atZone(academicZone).dayOfWeek.value == day
-                    }
+                (DayOfWeek.MONDAY.value..DayOfWeek.FRIDAY.value).forEach { day ->
                     FilterChip(
                         selected = selectedDay == day,
                         onClick = { selectedDay = day },
                         label = { Text(DayOfWeek.of(day).getDisplayName(TextStyle.SHORT, Locale.ENGLISH).uppercase()) },
-                        enabled = hasClasses || selectedDay == day,
                     )
                 }
             }
@@ -934,11 +929,11 @@ internal fun ScheduleScreen(
                 }
             }
         }
-        if (datedTimetable == null) {
+        if (state.loading && daySlots.isEmpty() && importedForDay.isEmpty()) {
             item { Text("Loading timetable…") }
         } else if (daySlots.isEmpty() && importedForDay.isEmpty()) {
             item {
-                EmptyStateCard("No classes", if (datedTimetable.suppression.any { it.suppresses(selectedDate) }) "Classes are paused for the exam period." else "No classes are scheduled for this date.")
+                EmptyStateCard("No classes", "No recurring classes are scheduled for this weekday.")
             }
         } else {
             items(daySlots, key = { "timeline-slot:${it.slotId}" }) { slot ->

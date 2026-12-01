@@ -10,6 +10,26 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 class CurrentSemesterResolverTest {
+    @Test fun `selects a term starting tomorrow when the saved calendar has no FAT closing marker`() = runTest {
+        val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
+            error("Unexpected gateway call")
+        } as VtopGateway
+        val today = LocalDate.of(2026, 12, 1)
+        val gateway = object : VtopGateway by unused {
+            override suspend fun exams(semesterId: String): List<ExamRecord> = emptyList()
+            override suspend fun academicCalendar(semesterId: String): List<AcademicCalendarRecord> =
+                if (semesterId == "winter") listOf(AcademicCalendarRecord("start", today.plusDays(1), "Commencement of classes", "Instructional Day"))
+                else listOf(AcademicCalendarRecord("other", today.minusDays(1), "Last instructional day", "Instructional Day"))
+        }
+        val options = listOf(SemesterOption("winter", "Winter Semester 2026-27"), SemesterOption("fall", "Fall Semester 2026-27"))
+        val result = CurrentSemesterResolver(gateway) {
+            today.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant().toEpochMilli()
+        }.resolve(options, setOf("fall"), "fall")
+
+        assertEquals("winter", result.selectedId)
+        assertTrue(result.rolloverDetected)
+    }
+
     @Test fun `explicit historical selection remains selected without automatic discovery`() = runTest {
         val gateway = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
             error("Explicit selection must not probe other semesters")
