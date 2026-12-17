@@ -18,13 +18,17 @@ class TimetableRepository(
 ) {
     fun observe(semesterId: String): Flow<List<SlotWithCourse>> = dao.observeTimetable(semesterId)
 
-    suspend fun refresh(semesterId: String, semesterName: String): Result<Unit> {
+    suspend fun refresh(
+        semesterId: String,
+        semesterName: String,
+        prefetched: TimetableSnapshot? = null,
+    ): Result<Unit> {
         val attempt = clock()
         dao.upsertSyncResource(
             SyncResourceEntity(RESOURCE, "SYNCING", attempt, null, null),
         )
         return runCatching {
-            val snapshot = gateway.timetable(semesterId)
+            val snapshot = prefetched ?: gateway.timetable(semesterId)
             require(snapshot.courses.isNotEmpty() && snapshot.slots.isNotEmpty()) {
                 "VTOP returned an empty timetable"
             }

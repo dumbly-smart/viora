@@ -1,6 +1,10 @@
 package app.viora.domain
 
-data class SemesterSelection(val selectedId: String?, val rolloverDetected: Boolean)
+data class SemesterSelection(
+    val selectedId: String?,
+    val rolloverDetected: Boolean,
+    val timetablePrefetched: Boolean = false,
+)
 
 object SemesterRollover {
     fun select(remoteIds: List<String>, cachedIds: Set<String>, savedId: String?, confirmedCurrentId: String? = null): SemesterSelection {
