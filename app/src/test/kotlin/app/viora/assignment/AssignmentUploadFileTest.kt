@@ -55,6 +55,8 @@ class AssignmentUploadFileTest {
             "https://vtop.vit.ac.in/vtop/examinations/upload",
             resolveAssignmentUploadAction("/vtop/examinations/upload").toString(),
         )
+        assertEquals("https://vtop.vit.ac.in/vtop/examinations/upload", resolveAssignmentUploadAction("examinations/upload").toString())
+        assertTrue(runCatching { resolveAssignmentUploadAction("https://guest@vtop.vit.ac.in/vtop/upload") }.isFailure)
         assertTrue(runCatching { resolveAssignmentUploadAction("http://vtop.vit.ac.in/vtop/upload") }.isFailure)
         assertTrue(runCatching { resolveAssignmentUploadAction("https://files.example/vtop/upload") }.isFailure)
         assertTrue(runCatching { resolveAssignmentUploadAction("//files.example/vtop/upload") }.isFailure)

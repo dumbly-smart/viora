@@ -83,9 +83,15 @@ internal fun requireAssignmentUploadLocator(
     ?: throw IOException("VTOP did not provide a current upload form for this assessment")
 
 internal fun resolveAssignmentUploadAction(requestPath: String): HttpUrl {
-    val resolved = "https://vtop.vit.ac.in/".toHttpUrl().resolve(requestPath)
+    // VTOP inserts assignment forms into the /vtop/content shell.
+    if (requestPath.isBlank() || requestPath.startsWith("//") || '\\' in requestPath || '#' in requestPath) {
+        throw IOException("VTOP provided an invalid assessment upload action")
+    }
+    val resolved = "https://vtop.vit.ac.in/vtop/".toHttpUrl().resolve(requestPath)
         ?: throw IOException("VTOP provided an invalid assessment upload action")
-    if (resolved.scheme != "https" || resolved.host != "vtop.vit.ac.in" || resolved.port != 443) {
+    if (resolved.scheme != "https" || resolved.host != "vtop.vit.ac.in" || resolved.port != 443 ||
+        resolved.username.isNotEmpty() || resolved.password.isNotEmpty() || !resolved.encodedPath.startsWith("/vtop/")
+    ) {
         throw IOException("Blocked an unsafe assessment upload action")
     }
     return resolved

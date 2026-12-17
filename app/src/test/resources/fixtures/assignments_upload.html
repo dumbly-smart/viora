@@ -1,0 +1,28 @@
+<table class="customTable">
+  <thead><tr><th>Title</th><th>Due Date</th><th>Upload</th></tr></thead>
+  <tbody>
+    <tr><td>Lab task</td><td>19-Dec-2099</td><td>
+      <form action="/vtop/question"><input type="hidden" name="ignore" value="question"></form>
+      <form action="examinations/upload" method="post" enctype="multipart/form-data">
+        <input name="code" type="hidden" value="lab">
+        <input type="file" name="solution" accept=".pdf">
+      </form>
+    </td></tr>
+    <tr><td>Theory task</td><td>20-Dec-2099</td><td>
+      <input form="theory-form" name="code" type="hidden" value="theory">
+      <input form="theory-form" type="file" name="attachment" accept="application/pdf" data-max-bytes="4096">
+    </td></tr>
+    <tr><td>Reading</td><td>21-Dec-2099</td><td>
+      <button type="button" data-bs-target="#reading-upload">Upload</button>
+    </td></tr>
+  </tbody>
+</table>
+<form id="theory-form" method="POST" action="https://vtop.vit.ac.in/vtop/examinations/submit" enctype="multipart/form-data">
+  <input type="hidden" name="_csrf" value="synthetic-token">
+</form>
+<div id="reading-upload">
+  <form method="POST" action="/vtop/examinations/submit" enctype="multipart/form-data">
+    <input type="hidden" name="code" value="reading">
+    <input type="file" name="file">
+  </form>
+</div>

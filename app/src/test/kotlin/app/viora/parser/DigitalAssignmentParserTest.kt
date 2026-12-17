@@ -90,4 +90,45 @@ class DigitalAssignmentParserTest {
 
         assertNull(assignment.uploadLocator)
     }
+
+    private fun uploadFixture() = requireNotNull(javaClass.getResource("/fixtures/assignments_upload.html")).readText()
+    private fun parsed(html: String) = (DigitalAssignmentParser().parseDetails(
+        html, DigitalAssignmentSubject("CLASS", "SYN101", "Synthetic Course"),
+    ) as ParseResult.Success).value
+
+    @Test fun `finds the file form instead of the first unrelated row action`() {
+        val form = requireNotNull(parsed(uploadFixture())[0].uploadLocator)
+        assertEquals(mapOf("code" to "lab"), form.fields)
+        assertEquals("solution", form.fileField)
+        assertEquals(setOf(".pdf"), form.acceptedMimeTypes)
+    }
+
+    @Test fun `resolves explicit form ownership without borrowing fields from other rows`() {
+        val form = requireNotNull(parsed(uploadFixture())[1].uploadLocator)
+        assertEquals(mapOf("code" to "theory", "_csrf" to "synthetic-token"), form.fields)
+        assertEquals("attachment", form.fileField)
+        assertEquals(4096L, form.maxBytes)
+    }
+
+    @Test fun `accepts a unique row linked modal but never a shared modal`() {
+        val html = uploadFixture()
+        assertEquals("reading", parsed(html)[2].uploadLocator?.fields?.get("code"))
+        val shared = html.replace("name=\"attachment\"", "name=\"attachment\" data-bs-target=\"#reading-upload\"")
+        assertNull(parsed(shared)[2].uploadLocator)
+    }
+
+    @Test fun `does not offer disabled cross-origin or ambiguous form controls`() {
+        val html = uploadFixture()
+        assertNull(parsed(html.replace("type=\"file\"", "type=\"file\" disabled"))[0].uploadLocator)
+        assertNull(parsed(html.replace("examinations/upload", "https://elsewhere.example/upload"))[0].uploadLocator)
+        assertNull(parsed(html.replace("</form>", "<input type=\"file\" name=\"other\"></form>"))[0].uploadLocator)
+    }
+
+    @Test fun `recognizes th header aliases and rejects authentication responses`() {
+        val html = uploadFixture().replace("<thead><tr>", "<thead><tr class=\"tableHeader\">")
+            .replace(">Title<", ">Assignment Title<").replace(">Due Date<", ">Due Date &amp; Time<")
+        assertEquals(3, parsed(html).size)
+        val result = DigitalAssignmentParser().parseDetails("<input type=password>$html", DigitalAssignmentSubject("CLASS", "SYN101", "Synthetic"))
+        assertEquals(ParseResult.AuthenticationRequired, result)
+    }
 }

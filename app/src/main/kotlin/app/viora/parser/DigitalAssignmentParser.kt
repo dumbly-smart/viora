@@ -2,6 +2,7 @@ package app.viora.parser
 
 import app.viora.network.DigitalAssignmentRecord
 import app.viora.network.AssignmentUploadLocator
+import app.viora.network.resolveAssignmentUploadAction
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
@@ -27,8 +28,9 @@ class DigitalAssignmentParser {
         val document = Jsoup.parse(html)
         if (VtopDocument.isAuthenticationPage(document)) return ParseResult.AuthenticationRequired
         val table = document.select("table.customTable").firstOrNull { candidate ->
-            candidate.select("tr.tableHeader td, thead th").map { normalize(it.text()) }.let { headers ->
-                headers.any { it == "title" } && headers.any { it == "due date" }
+            candidate.select("tr.tableHeader td, tr.tableHeader th, thead th, thead td").map { normalize(it.text()) }.let { headers ->
+                headers.any { it in setOf("title", "assignment title", "digital assignment") } &&
+                    headers.any { it in setOf("due date", "due date & time", "deadline") }
             }
         } ?: return ParseResult.InvalidDocument("Digital assignment detail table was not found")
         val headerRow = table.selectFirst("tr.tableHeader") ?: table.selectFirst("thead tr")
@@ -89,16 +91,46 @@ class DigitalAssignmentParser {
     }
 
     private fun uploadLocator(row: Element): AssignmentUploadLocator? {
-        val form = row.selectFirst("form") ?: return null
-        val action = form.attr("action").trim()
-        if (action.isBlank() || action.startsWith("//") || action.contains(":") || !action.startsWith('/')) return null
-        if (!form.attr("method").equals("post", ignoreCase = true)) return null
-        if (!form.attr("enctype").equals("multipart/form-data", ignoreCase = true)) return null
-        val file = form.selectFirst("input[type=file][name]") ?: return null
-        val fileField = file.attr("name").trim().takeIf(String::isNotBlank) ?: return null
-        val fields = form.select("input[type=hidden][name]").associate { input ->
-            input.attr("name") to input.attr("value")
+        val document = row.ownerDocument() ?: return null
+        val forms = row.select("form").toMutableSet()
+        // A row can explicitly own a separate form, or open its own upload dialog.
+        // Never borrow a shared modal that only JavaScript can bind to a specific row.
+        for (attribute in listOf("form", "data-target", "data-bs-target")) {
+            for (trigger in row.select("[$attribute]")) {
+                val target = trigger.attr(attribute)
+                if (attribute != "form" && !target.startsWith('#')) continue
+                val id = target.removePrefix("#").takeIf(String::isNotBlank) ?: continue
+                val linked = document.select("[id]").singleOrNull { it.id() == id } ?: continue
+                val linkedRow = linked.closest("tr")
+                if (linkedRow != null && linkedRow != row) continue
+                if (document.select("[form], [data-target], [data-bs-target]").any { other ->
+                    other.closest("tr") != row && (other.attr("form") == id ||
+                        other.attr("data-target") == "#$id" || other.attr("data-bs-target") == "#$id")
+                }) continue
+                if (linked.tagName() == "form") forms.add(linked) else forms.addAll(linked.select("form"))
+            }
         }
+        return forms.mapNotNull { form ->
+            val inputs = form.select("input[name]:not([form])").toMutableList()
+            if (form.id().isNotEmpty()) {
+                val external = document.select("input[name][form]").filter { it.attr("form") == form.id() }
+                if (external.any { (it.closest("tr") ?: row) != row }) return@mapNotNull null
+                inputs.addAll(external)
+            }
+            uploadForm(form, inputs.filterNot { it.hasAttr("disabled") || it.closest("fieldset[disabled]") != null })
+        }.singleOrNull()
+    }
+
+    private fun uploadForm(form: Element, inputs: List<Element>): AssignmentUploadLocator? {
+        val action = form.attr("action").trim()
+        if (runCatching { resolveAssignmentUploadAction(action) }.isFailure) return null
+        if (!form.attr("method").trim().equals("post", ignoreCase = true)) return null
+        if (!form.attr("enctype").trim().equals("multipart/form-data", ignoreCase = true)) return null
+        val file = inputs.singleOrNull { it.attr("type").equals("file", true) } ?: return null
+        val fileField = file.attr("name").trim().takeIf(String::isNotBlank) ?: return null
+        val hidden = inputs.filter { it.attr("type").equals("hidden", true) && it.attr("name").isNotBlank() }
+        val fields = hidden.associate { it.attr("name") to it.attr("value") }
+        if (fields.size != hidden.size || fileField in fields) return null
         val accepted = file.attr("accept").split(',').map(String::trim).filter(String::isNotBlank).toSet()
         val maxBytes = sequenceOf(file.attr("data-max-bytes"), form.attr("data-max-bytes"))
             .mapNotNull(String::toLongOrNull)
