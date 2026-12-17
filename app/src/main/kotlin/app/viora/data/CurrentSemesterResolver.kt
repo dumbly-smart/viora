@@ -17,6 +17,25 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
+private val regularTerm = Regex("""(fall|monsoon|winter)(?:semester|sem)?(\d{4})(?:\d{2}|\d{4})""")
+
+// The VTOP dropdown can show Fall before Winter within one academic year.
+// Keep opaque VTOP IDs and unrelated options in their original positions.
+private fun rolloverOrder(options: List<SemesterOption>): List<SemesterOption> {
+    val ordered = options.toMutableList()
+    val fallIndices = mutableMapOf<String, Int>()
+    options.forEachIndexed { index, option ->
+        val name = option.name.lowercase().filter(Char::isLetterOrDigit)
+        val (term, year) = regularTerm.matchEntire(name)?.destructured ?: return@forEachIndexed
+        if (term == "winter") {
+            fallIndices.remove(year)?.let { java.util.Collections.swap(ordered, it, index) }
+        } else {
+            fallIndices[year] = index
+        }
+    }
+    return ordered
+}
+
 /** VTOP can list next-term registration before the current term's FAT ends. */
 class CurrentSemesterResolver(
     private val gateway: VtopGateway,
@@ -30,7 +49,8 @@ class CurrentSemesterResolver(
         cachedCalendar: List<ExamCalendarDate> = emptyList(),
         cachedExams: List<ExamWindow> = emptyList(),
     ): SemesterSelection {
-        val ids = options.map { it.id }
+        val ordered = rolloverOrder(options)
+        val ids = ordered.map { it.id }
         if (explicitlySelectedId in ids) return SemesterSelection(explicitlySelectedId, false)
         val zone = ZoneId.of("Asia/Kolkata")
         val now = clock()
@@ -44,7 +64,7 @@ class CurrentSemesterResolver(
             val fatEnd = programFatCompletionMillis(exams, calendar, zone)
             if (fatEnd != null && now < fatEnd) return SemesterSelection(savedId, false)
 
-            val upcomingStarted = options.take(savedIndex).asReversed().firstOrNull { option ->
+            val upcomingStarted = ordered.take(savedIndex).asReversed().firstOrNull { option ->
                 val candidateCalendar = calendar(option.id).orEmpty()
                 val begins = semesterInstructionStart(candidateCalendar) ?: confirmedInstructionStart(option.name)
                 begins != null && !begins.isAfter(today.plusDays(1))
@@ -54,7 +74,7 @@ class CurrentSemesterResolver(
 
             // VTOP lists newer terms ahead of the saved term. Skip an
             // intervening term only if its FAT is already known to be over.
-            for (option in options.take(savedIndex).asReversed()) {
+            for (option in ordered.take(savedIndex).asReversed()) {
                 val candidateCalendar = calendar(option.id).orEmpty()
                 val candidateEnd = programFatCompletionMillis(emptyList(), candidateCalendar, zone)
                 if (candidateEnd == null || now < candidateEnd) return SemesterSelection(option.id, true)
@@ -65,7 +85,7 @@ class CurrentSemesterResolver(
         // On first setup use the latest term that has started, while
         // giving an ongoing FAT in the immediately preceding term priority.
         var active: String? = null
-        for (option in options) {
+        for (option in ordered) {
             val calendar = calendar(option.id).orEmpty()
             val begins = instructionDate(calendar)
             if (begins != null && begins > today) continue

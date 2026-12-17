@@ -10,6 +10,48 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 class CurrentSemesterResolverTest {
+    private val fall = SemesterOption("2026-ODD", "Fall Semester 2026-27")
+    private val winter = SemesterOption("2026-EVEN", "Winter Semester 2026-27")
+
+    private fun resolverOn(
+        today: LocalDate,
+        calendars: Map<String, List<AcademicCalendarRecord>> = emptyMap(),
+    ): CurrentSemesterResolver {
+        val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
+            error("Unexpected gateway call")
+        } as VtopGateway
+        val gateway = object : VtopGateway by unused {
+            override suspend fun exams(semesterId: String): List<ExamRecord> = emptyList()
+            override suspend fun academicCalendar(semesterId: String) = calendars[semesterId].orEmpty()
+        }
+        return CurrentSemesterResolver(gateway) {
+            today.atStartOfDay(ZoneId.of("Asia/Kolkata")).toInstant().toEpochMilli()
+        }
+    }
+
+    @Test fun `saved fall rolls forward when VTOP lists winter second`() = runTest {
+        val resolver = resolverOn(LocalDate.of(2026, 12, 17))
+        val options = listOf(fall, winter)
+        val result = resolver.resolve(options, setOf(fall.id, winter.id), fall.id)
+        assertEquals(winter.id, result.selectedId)
+        assertTrue(result.rolloverDetected)
+        assertFalse(resolver.resolve(options, setOf(fall.id, winter.id), winter.id).rolloverDetected)
+        assertEquals(fall.id, resolver.resolve(options, setOf(fall.id), fall.id, fall.id).selectedId)
+    }
+
+    @Test fun `fall remains active during its confirmed program FAT even with winter listed second`() = runTest {
+        val today = LocalDate.of(2026, 12, 2)
+        val closing = AcademicCalendarRecord("fat", today, "FAT examinations conclude", "Exam day")
+        val resolver = resolverOn(today, mapOf(fall.id to listOf(closing)))
+        assertEquals(fall.id, resolver.resolve(listOf(fall, winter), setOf(fall.id), fall.id).selectedId)
+    }
+
+    @Test fun `winter from a previous academic year cannot replace fall`() = runTest {
+        val previous = winter.copy(id = "old", name = "Winter Semester 2025-26")
+        val resolver = resolverOn(LocalDate.of(2026, 12, 17))
+        assertEquals(fall.id, resolver.resolve(listOf(fall, previous), setOf(fall.id), fall.id).selectedId)
+    }
+
     @Test fun `selects a term starting tomorrow when the saved calendar has no FAT closing marker`() = runTest {
         val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
             error("Unexpected gateway call")
