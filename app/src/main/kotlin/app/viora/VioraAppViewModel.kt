@@ -19,7 +19,9 @@ import app.viora.database.SemesterEntity
 import app.viora.database.ImportedCalendarEventEntity
 import app.viora.calendar.CalendarExportProjector
 import app.viora.data.MaterialDownloadState
+import app.viora.data.materialMessage
 import app.viora.domain.AttendanceCalculator
+import app.viora.network.AuthenticationException
 import app.viora.network.SemesterOption
 import app.viora.network.CalendarGroup
 import app.viora.network.SessionState
@@ -497,15 +499,44 @@ class VioraAppViewModel(
     fun interactiveVerificationError(message: String) = mutableState.update { it.copy(loading = false, error = message) }
     fun openMaterial(material: CourseMaterialEntity, share: Boolean = false) {
         mutableState.update { it.copy(loading = true, error = null) }
-        viewModelScope.launch { graph.materialManager.open(material, courseName(material), share).onFailure { mutableState.update { state -> state.copy(error = "Could not download or open that material") } }; mutableState.update { it.copy(loading = false) } }
+        viewModelScope.launch {
+            graph.materialManager.open(material, courseName(material), share)
+                .onFailure { reportMaterialFailure(it) }
+            mutableState.update { it.copy(loading = false) }
+        }
     }
     fun downloadMaterial(material: CourseMaterialEntity) {
-        viewModelScope.launch { graph.materialManager.download(material, courseName(material)).onFailure { mutableState.update { state -> state.copy(error = "Could not download that material") } } }
+        mutableState.update { it.copy(error = null) }
+        viewModelScope.launch {
+            graph.materialManager.download(material, courseName(material)).onFailure { reportMaterialFailure(it) }
+        }
     }
     fun downloadMaterials(materials: List<CourseMaterialEntity>) {
+        mutableState.update { it.copy(error = null) }
         viewModelScope.launch {
-            val failures = materials.count { graph.materialManager.download(it, courseName(it)).isFailure }
-            if (failures > 0) mutableState.update { it.copy(error = "$failures material download(s) failed") }
+            var failureCount = 0
+            var firstFailure: Throwable? = null
+            for (material in materials) {
+                val failure = graph.materialManager.download(material, courseName(material)).exceptionOrNull() ?: continue
+                if (failure is AuthenticationException) {
+                    reportMaterialFailure(failure)
+                    return@launch
+                }
+                failureCount++
+                if (firstFailure == null) firstFailure = failure
+            }
+            firstFailure?.let { reportMaterialFailure(it, failureCount.takeIf { count -> count > 1 }) }
+        }
+    }
+    private fun reportMaterialFailure(failure: Throwable, failures: Int? = null) {
+        val verificationRequired = (failure as? AuthenticationException)?.verificationRequired == true
+        if (verificationRequired) scheduler.applyRecovery(SyncRecovery.VERIFY)
+        val message = failure.materialMessage()
+        mutableState.update {
+            it.copy(
+                error = failures?.let { count -> "$count downloads failed. $message" } ?: message,
+                reauthRequired = it.reauthRequired || verificationRequired,
+            )
         }
     }
     private fun courseName(material: CourseMaterialEntity): String {
