@@ -24,27 +24,30 @@ Viora uses its own cookie jar and never imports browser cookies. App logout is l
 
 ## Automatic recovery after successful setup
 
-With remembered login enabled, SessionManager serializes silent authentication
-across foreground and background graphs. Expired-session authentication errors
-trigger a fresh local sign-in. Exhausted text-CAPTCHA attempts return a retryable
-recovery state rather than requesting the username and password again.
+SessionManager serializes session checks across foreground and background
+graphs. It checks the existing session before using remembered credentials.
+An HTTP 404 from one academic resource does not clear the cookie jar. An
+unrecognized session page is treated as unavailable, not as proof of either
+a valid session or expired credentials.
 
-Foreground and background resource reads reconnect and retry once if their
-session expires in the middle of sync. A second expiry is deferred rather than
-looping. Foreground retries back off from 15 seconds up to five minutes while
-the ViewModel is alive; WorkManager also retries transient recovery failures.
-Valid caches and the configured account remain visible throughout recovery.
-User refresh can retry sooner, and logout cancels pending recovery before wiping
-local state. These read retries never replay an assessment upload.
+When a resource reports an authentication error, Viora checks the session
+again. If it is still active or successfully restored, Viora retries the
+academic reads once. These read retries never replay an assessment upload.
 
-Missing/rejected saved credentials or VTOP-required interactive verification can
-still require user attention. They produce an explicit dashboard action, not an
-automatic navigation back to setup after an account has been configured. Choosing
-not to retain credentials and explicit local logout retain their existing meaning.
+A recoverable outage leaves the last successful timetable visible and queues
+at most one unique recovery job. It runs when connected, no sooner than 20
+minutes later. Android may delay it. That job does not schedule another retry.
+Opening Viora or tapping Sync can try sooner. Normal periodic sync keeps its
+own schedule, and logout cancels pending work before clearing local data.
+
+A CAPTCHA that requires the user, a mandatory VTOP account action, or missing
+or rejected credentials pauses automatic recovery. Viora keeps the configured
+dashboard and cached data visible and asks the user to verify or sign in.
+Neither retry nor recovery changes the user's credential-storage choice.
 
 ## Foreground sync
 
-Every cold start and user refresh enqueues unique sync work. Apply a short freshness window to avoid duplicate traffic during rotations/relaunches. Fetch independent resources concurrently with a small cap; serialize calls that share CSRF/session state.
+Cold starts and user refreshes check VTOP while keeping the cached dashboard available. Fetch independent resources concurrently with a small cap; serialize calls that share CSRF/session state.
 
 Suggested priority:
 
@@ -57,7 +60,7 @@ Each resource commits independently in a Room transaction. One broken VTOP page 
 
 ## Background sync
 
-Use unique periodic WorkManager work with network and battery constraints. Android periodic work has a minimum interval and is not exact; use a conservative cadence such as 4–6 hours, plus app-open sync. Back off exponentially on VTOP errors, stop retry storms on authentication failure, and add jitter.
+Use unique periodic WorkManager work with network and battery constraints. Android periodic work has a minimum interval and is not exact; use a conservative cadence such as 4–6 hours, plus app-open sync. Keep the one-time recovery job separate from the periodic schedule and do not repeat it on failure.
 
 Notifications are change-driven: compare the new snapshot with the last committed snapshot, write a durable ledger entry, then notify once. Never infer “new DA” merely because a parser temporarily returned an empty page.
 
