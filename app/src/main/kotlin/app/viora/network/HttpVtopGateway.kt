@@ -13,6 +13,7 @@ import app.viora.parser.CourseMaterialParser
 import app.viora.parser.SemesterParser
 import app.viora.parser.TimetableParser
 import app.viora.parser.VtopDocument
+import app.viora.domain.isAssignmentSubmitted
 import app.viora.domain.sameCourseCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -186,11 +187,16 @@ class HttpVtopGateway(
         fileName: String,
         mimeType: String,
         bytes: ByteArray,
+        approvedLastUpload: String?,
     ) = withContext(Dispatchers.IO) {
         require(bytes.isNotEmpty() && bytes.size <= 10 * 1024 * 1024) { "Invalid assessment file size" }
         val records = digitalAssignments(semesterId)
         val locator = requireAssignmentUploadLocator(records, assignmentId)
-        val due = records.single { it.id == assignmentId }.dueAt
+        val current = records.single { it.id == assignmentId }
+        // Another device may have submitted between the confirmation and this fresh form.
+        val existing = current.lastUpload.takeIf { isAssignmentSubmitted(current.status, it) }
+        if (existing != approvedLastUpload) throw IOException("The VTOP submission changed before upload")
+        val due = current.dueAt
         require(due != null && due.isAfter(java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")))) {
             "VTOP did not provide an open assessment deadline"
         }

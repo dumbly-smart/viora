@@ -54,7 +54,7 @@ class ResultsRepositoryInstrumentedTest {
         override suspend fun timetable(semesterId: String) = TimetableSnapshot(emptyList(), emptyList())
         override suspend fun attendance(semesterId: String) = AttendanceSnapshot(emptyList())
         override suspend fun digitalAssignments(semesterId: String) = emptyList<DigitalAssignmentRecord>()
-        override suspend fun uploadDigitalAssignment(semesterId: String, assignmentId: String, fileName: String, mimeType: String, bytes: ByteArray) = Unit
+        override suspend fun uploadDigitalAssignment(semesterId: String, assignmentId: String, fileName: String, mimeType: String, bytes: ByteArray, approvedLastUpload: String?) = Unit
         override suspend fun exams(semesterId: String) = emptyList<ExamRecord>()
         override suspend fun cgpa() = CgpaSnapshot(null, null, null, emptyMap())
         override suspend fun academicCalendar(semesterId: String) = emptyList<AcademicCalendarRecord>()

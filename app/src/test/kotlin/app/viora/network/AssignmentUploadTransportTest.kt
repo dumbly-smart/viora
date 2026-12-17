@@ -43,7 +43,7 @@ class AssignmentUploadTransportTest {
                     val row = "<tr class='tableContent'><td>1</td><td>CLASS</td><td>SYN101</td><td>Synthetic</td><td>Lab</td></tr>"
                     "<table>" + row + (if (brokenSecondSubject) row.replace("CLASS", "SECOND") else "") + "</table>"
                 }
-                "/vtop/examinations/processDigitalAssignment" -> if (subjectCount++ == 0) html else "<input type=password>"
+                "/vtop/examinations/processDigitalAssignment" -> if (!brokenSecondSubject || subjectCount++ == 0) html else "<input type=password>"
                 "/vtop/examinations/submit" -> {
                     posts++
                     val body = requireNotNull(request.body)
@@ -99,5 +99,22 @@ class AssignmentUploadTransportTest {
         val result = runCatching { gateway(brokenSecondSubject = true).digitalAssignments("term") }
         assertTrue(result.exceptionOrNull() is AuthenticationException)
         assertEquals(0, posts)
+    }
+
+    @Test fun `a pending submission cannot silently become a replacement`() = runTest {
+        val changed = gateway(table.replace("Not uploaded", "submitted-elsewhere.pdf"))
+        val result = runCatching { changed.uploadDigitalAssignment("term", id, "answer.pdf", "application/pdf", byteArrayOf(1)) }
+        assertTrue(result.isFailure)
+        assertEquals(0, posts)
+    }
+
+    @Test fun `only the reviewed previous file may be replaced`() = runTest {
+        val existing = gateway(table.replace("Not uploaded", "previous.pdf"))
+        assertTrue(runCatching {
+            existing.uploadDigitalAssignment("term", id, "answer.pdf", "application/pdf", byteArrayOf(1), "different.pdf")
+        }.isFailure)
+        assertEquals(0, posts)
+        existing.uploadDigitalAssignment("term", id, "answer.pdf", "application/pdf", byteArrayOf(1), "previous.pdf")
+        assertEquals(1, posts)
     }
 }

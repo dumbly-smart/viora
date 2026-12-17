@@ -24,13 +24,14 @@ class AssignmentUploadRepository(
         assignmentId: String,
         uri: Uri,
         fileName: String,
-        replacing: Boolean,
+        approvedLastUpload: String?,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val before = gateway.digitalAssignments(semesterId).singleOrNull { it.id == assignmentId }
                 ?: throw UploadFormUnavailable()
             val locator = before.uploadLocator ?: throw UploadFormUnavailable()
-            if (isAssignmentSubmitted(before.status, before.lastUpload) != replacing) throw UploadFormUnavailable()
+            val existing = before.lastUpload.takeIf { isAssignmentSubmitted(before.status, it) }
+            if (existing != approvedLastUpload) throw UploadFormUnavailable()
             val mimeType = contentResolver.getType(uri)?.trim().orEmpty().ifBlank { "application/octet-stream" }
             require(locator.accepts(mimeType, fileName)) { "VTOP does not accept this file type for the assessment" }
             val upload = contentResolver.openInputStream(uri)?.use { input ->
@@ -38,7 +39,7 @@ class AssignmentUploadRepository(
             } ?: throw IOException("The selected assessment file could not be opened")
             require(upload.bytes.isNotEmpty()) { "An empty file cannot be submitted" }
             try {
-                gateway.uploadDigitalAssignment(semesterId, assignmentId, upload.fileName, upload.mimeType, upload.bytes)
+                gateway.uploadDigitalAssignment(semesterId, assignmentId, upload.fileName, upload.mimeType, upload.bytes, approvedLastUpload)
                 assignments.refresh(semesterId, uploaded = before).getOrThrow()
             } catch (cancelled: CancellationException) {
                 throw cancelled

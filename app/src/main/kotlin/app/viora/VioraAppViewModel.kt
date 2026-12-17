@@ -445,7 +445,7 @@ class VioraAppViewModel(
                 check(!signingOut && state.value.activeSemester?.id == semesterId)
                 graph.assignmentUploads.upload(
                     semesterId, assignment.id, uri, review.fileName,
-                    isAssignmentSubmitted(assignment.status, assignment.lastUpload),
+                    assignment.lastUpload.takeIf { isAssignmentSubmitted(assignment.status, it) },
                 ).getOrThrow()
             }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             if (signingOut) return@launch

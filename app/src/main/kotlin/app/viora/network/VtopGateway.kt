@@ -128,7 +128,7 @@ interface VtopGateway {
     suspend fun timetable(semesterId: String): TimetableSnapshot
     suspend fun attendance(semesterId: String): AttendanceSnapshot
     suspend fun digitalAssignments(semesterId: String): List<DigitalAssignmentRecord>
-    suspend fun uploadDigitalAssignment(semesterId: String, assignmentId: String, fileName: String, mimeType: String, bytes: ByteArray)
+    suspend fun uploadDigitalAssignment(semesterId: String, assignmentId: String, fileName: String, mimeType: String, bytes: ByteArray, approvedLastUpload: String? = null)
     suspend fun exams(semesterId: String): List<ExamRecord>
     suspend fun marks(semesterId: String): List<MarkRecord>
     suspend fun grades(semesterId: String): GradeSnapshot

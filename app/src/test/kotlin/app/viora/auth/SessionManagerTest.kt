@@ -159,7 +159,7 @@ class SessionManagerTest {
         override suspend fun timetable(semesterId: String) = TimetableSnapshot(emptyList(), emptyList())
         override suspend fun attendance(semesterId: String) = app.viora.network.AttendanceSnapshot(emptyList())
         override suspend fun digitalAssignments(semesterId: String) = emptyList<app.viora.network.DigitalAssignmentRecord>()
-        override suspend fun uploadDigitalAssignment(semesterId: String, assignmentId: String, fileName: String, mimeType: String, bytes: ByteArray) = Unit
+        override suspend fun uploadDigitalAssignment(semesterId: String, assignmentId: String, fileName: String, mimeType: String, bytes: ByteArray, approvedLastUpload: String?) = Unit
         override suspend fun exams(semesterId: String) = emptyList<app.viora.network.ExamRecord>()
         override suspend fun marks(semesterId: String) = emptyList<app.viora.network.MarkRecord>()
         override suspend fun grades(semesterId: String) = app.viora.network.GradeSnapshot(emptyList(), null)
