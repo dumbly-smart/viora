@@ -8,6 +8,11 @@ import okhttp3.Request
 import okhttp3.Response
 
 private const val MAX_MATERIAL_BYTES = 50L * 1024 * 1024
+private const val MATERIAL_SNIFF_BYTES = 8192L
+
+internal enum class MaterialFileIssue { INVALID_LINK, NON_FILE, TOO_LARGE }
+
+internal class MaterialFileException(val issue: MaterialFileIssue) : IOException(issue.name)
 private val materialRoot = "https://vtop.vit.ac.in/vtop/".toHttpUrl()
 
 // Older rows can contain the original onclick action rather than a link.
@@ -28,7 +33,7 @@ internal fun materialLocator(raw: String): String {
         return value
     }
     if (candidate.isEmpty() || candidate.startsWith('#') || candidate.contains('(') && !candidate.contains('/')) {
-        throw IOException("VTOP provided an invalid material action")
+        throw MaterialFileException(MaterialFileIssue.INVALID_LINK)
     }
     return candidate
 }
@@ -37,16 +42,19 @@ private fun HttpUrl.checkedMaterialUrl(): HttpUrl {
     if (!isHttps || host != materialRoot.host || port != materialRoot.port ||
         username.isNotEmpty() || password.isNotEmpty() ||
         !encodedPath.startsWith("/vtop/") || encodedPath == "/vtop/") {
-        throw IOException("Blocked an invalid VTOP material link")
+        throw MaterialFileException(MaterialFileIssue.INVALID_LINK)
     }
     return this
 }
 
 internal fun materialLink(locator: String): HttpUrl =
     materialRoot.resolve(locator.removePrefix("vtop/"))?.checkedMaterialUrl()
-        ?: throw IOException("VTOP provided an invalid material link")
+        ?: throw MaterialFileException(MaterialFileIssue.INVALID_LINK)
 
-internal fun OkHttpClient.fetchMaterial(initial: Request): CourseMaterialDownload {
+internal fun OkHttpClient.fetchMaterial(
+    initial: Request,
+    authenticationError: (html: String, url: HttpUrl) -> AuthenticationException?,
+): CourseMaterialDownload {
     // Check every redirect before sending a request, not just the final response.
     val transport = newBuilder().followRedirects(false).build()
     var request = initial
@@ -54,33 +62,38 @@ internal fun OkHttpClient.fetchMaterial(initial: Request): CourseMaterialDownloa
         transport.newCall(request).execute().use { response ->
             if (response.isRedirect) {
                 val next = response.header("Location")?.let { request.url.resolve(it) }?.checkedMaterialUrl()
-                    ?: throw IOException("VTOP returned an invalid material redirect")
+                    ?: throw MaterialFileException(MaterialFileIssue.INVALID_LINK)
                 request = if (response.code == 307 || response.code == 308) {
                     request.newBuilder().url(next).build()
                 } else Request.Builder().url(next).get().build()
             } else {
-                return response.materialFile()
+                return response.materialFile(authenticationError)
             }
         }
     }
-    throw IOException("Too many course material redirects")
+    throw MaterialFileException(MaterialFileIssue.INVALID_LINK)
 }
 
-private fun Response.materialFile(): CourseMaterialDownload {
+private fun Response.materialFile(
+    authenticationError: (html: String, url: HttpUrl) -> AuthenticationException?,
+): CourseMaterialDownload {
+    val type = body.contentType()?.let { it.type + "/" + it.subtype }
+    val declaredHtml = type == "text/html" || type == "application/xhtml+xml"
+    val prefix = peekBody(MATERIAL_SNIFF_BYTES).string()
+    if (declaredHtml || prefix.trimStart { it.isWhitespace() || it == '\uFEFF' }.startsWith('<')) {
+        authenticationError(prefix, request.url)?.let { throw it }
+    }
     if (code == 401) throw AuthenticationException()
     if (code != 200) throw VtopHttpException(code)
-    val type = body.contentType()?.let { it.type + "/" + it.subtype }
-    if (type == "text/html" || type == "application/xhtml+xml" ||
+    if (declaredHtml || pageStart.containsMatchIn(prefix) ||
         (type == "application/json" && header("Content-Disposition") == null)) {
-        throw IOException("VTOP returned a page instead of a course file")
+        throw MaterialFileException(MaterialFileIssue.NON_FILE)
     }
     if (body.contentLength() > MAX_MATERIAL_BYTES || body.source().request(MAX_MATERIAL_BYTES + 1)) {
-        throw IOException("Course material is too large")
+        throw MaterialFileException(MaterialFileIssue.TOO_LARGE)
     }
     val bytes = body.bytes()
-    if (bytes.isEmpty() || isMaterialErrorPage(bytes)) {
-        throw IOException("VTOP returned an empty file or error page")
-    }
+    if (bytes.isEmpty()) throw MaterialFileException(MaterialFileIssue.NON_FILE)
     return CourseMaterialDownload(bytes, header("Content-Disposition")?.dispositionName(), type)
 }
 
@@ -90,7 +103,7 @@ private val pageStart = Regex(
 )
 
 internal fun isMaterialErrorPage(bytes: ByteArray): Boolean {
-    val prefix = String(bytes, 0, minOf(bytes.size, 8192), Charsets.UTF_8)
+    val prefix = String(bytes, 0, minOf(bytes.size, MATERIAL_SNIFF_BYTES.toInt()), Charsets.UTF_8)
     return pageStart.containsMatchIn(prefix)
 }
 

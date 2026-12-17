@@ -328,15 +328,30 @@ class HttpVtopGateway(
         val locator = materialLocator(downloadPath)
         val request = if (locator.startsWith("fileId:")) {
             val fileId = locator.removePrefix("fileId:").takeIf(String::isNotBlank)
-                ?: throw IOException("VTOP provided an invalid material ID")
-            val token = currentToken()
+                ?: throw MaterialFileException(MaterialFileIssue.INVALID_LINK)
+            if (csrf == null || authorizedId == null) {
+                when (sessionState()) {
+                    SessionState.Active -> Unit
+                    SessionState.Missing -> throw AuthenticationException()
+                    else -> throw AuthenticationException(verificationRequired = true)
+                }
+            }
+            val token = csrf ?: throw IOException("VTOP did not provide a CSRF token")
             val id = authorizedId ?: throw IOException("VTOP did not provide an authorized student ID")
             val body = FormBody.Builder().add("_csrf", token).add("authorizedID", id).add("fileId", fileId).build()
             Request.Builder().url(COURSE_MATERIAL_DOWNLOAD).post(body).build()
         } else {
             Request.Builder().url(materialLink(locator)).get().build()
         }
-        client.fetchMaterial(request)
+        client.fetchMaterial(request) { html, url ->
+            val document = Jsoup.parse(html)
+            when {
+                HttpDocument(html, url).requiresUserAction(document) -> AuthenticationException(verificationRequired = true)
+                VtopDocument.isAuthenticationPage(document) || url.encodedPath in setOf("/vtop/login", "/vtop/open/page") ->
+                    AuthenticationException()
+                else -> null
+            }
+        }
     }
 
     override suspend fun clearLocalSession() {
