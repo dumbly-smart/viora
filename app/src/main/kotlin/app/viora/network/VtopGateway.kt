@@ -49,6 +49,12 @@ data class AcademicCalendarRecord(val id: String, val date: LocalDate, val title
 data class ClassMessageRecord(val id: String, val courseCode: String, val courseTitle: String, val faculty: String, val subject: String, val body: String, val postedAt: LocalDateTime?)
 data class CourseMaterialRecord(val id: String, val courseCode: String, val title: String, val fileName: String, val downloadPath: String, val postedAt: LocalDateTime?)
 
+class CourseMaterialDownload(
+    val bytes: ByteArray,
+    val fileName: String? = null,
+    val contentType: String? = null,
+)
+
 data class AttendanceSnapshot(val records: List<AttendanceRecord>)
 
 data class DigitalAssignmentRecord(
@@ -126,6 +132,8 @@ interface VtopGateway {
     suspend fun courseMaterials(semesterId: String, courseCode: String, courseTitle: String, faculty: String): List<CourseMaterialRecord>
     suspend fun importInteractiveSession(cookieHeader: String): SessionState
     suspend fun downloadCourseMaterial(downloadPath: String): ByteArray
+    suspend fun downloadCourseFile(downloadPath: String): CourseMaterialDownload =
+        CourseMaterialDownload(downloadCourseMaterial(downloadPath))
 
     /** Clears Viora's local session only. It must not invoke VTOP's logout endpoint. */
     suspend fun clearLocalSession()

@@ -46,7 +46,7 @@ internal fun materialLink(locator: String): HttpUrl =
     materialRoot.resolve(locator.removePrefix("vtop/"))?.checkedMaterialUrl()
         ?: throw IOException("VTOP provided an invalid material link")
 
-internal fun OkHttpClient.fetchMaterial(initial: Request): ByteArray {
+internal fun OkHttpClient.fetchMaterial(initial: Request): CourseMaterialDownload {
     // Check every redirect before sending a request, not just the final response.
     val transport = newBuilder().followRedirects(false).build()
     var request = initial
@@ -59,14 +59,14 @@ internal fun OkHttpClient.fetchMaterial(initial: Request): ByteArray {
                     request.newBuilder().url(next).build()
                 } else Request.Builder().url(next).get().build()
             } else {
-                return response.materialBytes()
+                return response.materialFile()
             }
         }
     }
     throw IOException("Too many course material redirects")
 }
 
-private fun Response.materialBytes(): ByteArray {
+private fun Response.materialFile(): CourseMaterialDownload {
     if (code == 401) throw AuthenticationException()
     if (code != 200) throw VtopHttpException(code)
     val type = body.contentType()?.let { it.type + "/" + it.subtype }
@@ -81,15 +81,62 @@ private fun Response.materialBytes(): ByteArray {
     if (bytes.isEmpty() || isMaterialErrorPage(bytes)) {
         throw IOException("VTOP returned an empty file or error page")
     }
-    return bytes
+    return CourseMaterialDownload(bytes, header("Content-Disposition")?.dispositionName(), type)
 }
 
 private val pageStart = Regex(
-    """^(?:\s|\uFEFF|<!--.*?-->|<\?xml.*?\?>)*(?:<!doctype\s+html\b|<(?:html|head|body|form|script|title|meta|noscript)\b)""",
+    """^(?:[\s\uFEFF]++|<!--.*?-->|<\?xml.*?\?>)*+(?:<!doctype\s+html\b|<(?:html|head|body|form|script|title|meta|noscript)\b)""",
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
 )
 
 internal fun isMaterialErrorPage(bytes: ByteArray): Boolean {
     val prefix = String(bytes, 0, minOf(bytes.size, 8192), Charsets.UTF_8)
     return pageStart.containsMatchIn(prefix)
+}
+
+private val fileTypes = mapOf(
+    "pdf" to "application/pdf",
+    "ppt" to "application/vnd.ms-powerpoint",
+    "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "doc" to "application/msword",
+    "docx" to "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls" to "application/vnd.ms-excel",
+    "xlsx" to "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "zip" to "application/zip",
+    "jpg" to "image/jpeg",
+    "jpeg" to "image/jpeg",
+    "png" to "image/png",
+    "mp4" to "video/mp4",
+    "txt" to "text/plain",
+    "csv" to "text/csv",
+    "json" to "application/json",
+)
+
+internal fun materialMime(name: String) =
+    fileTypes[name.substringAfterLast('.', "").lowercase()] ?: "application/octet-stream"
+
+private fun String.dispositionName(): String? {
+    val encoded = Regex("""(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)""", RegexOption.IGNORE_CASE)
+        .find(this)?.groupValues?.get(1)
+    val name = encoded?.let { runCatching { java.net.URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }.getOrNull() }
+        ?: Regex("""(?:^|;)\s*filename\s*=\s*("[^"]*"|[^;]+)""", RegexOption.IGNORE_CASE)
+            .find(this)?.groupValues?.get(1)?.trim()?.removeSurrounding("\"")
+    return name?.substringAfterLast('/')?.substringAfterLast('\\')?.trim()?.trim('.')?.takeIf(String::isNotBlank)
+}
+
+internal fun CourseMaterialDownload.nameFor(fallback: String): String {
+    val name = fileName ?: fallback
+    val suffix = name.substringAfterLast('.', "").lowercase()
+    val knownExtension = suffix.takeIf { it in fileTypes }
+        ?: fileTypes.entries.firstOrNull { it.value == contentType }?.key
+    val signature = String(bytes, 0, minOf(bytes.size, 8), Charsets.ISO_8859_1)
+    val extension = when {
+        signature.startsWith("%PDF-") -> "pdf"
+        signature.startsWith("\u0089PNG\r\n\u001a\n") -> "png"
+        signature.startsWith("\u00ff\u00d8\u00ff") -> "jpg"
+        signature.startsWith("PK\u0003\u0004") -> knownExtension?.takeIf { it in setOf("pptx", "docx", "xlsx") } ?: "zip"
+        else -> knownExtension ?: "bin"
+    }
+    val stem = if (suffix in fileTypes || suffix == "bin") name.substringBeforeLast('.') else name
+    return stem.take(119 - extension.length) + "." + extension
 }

@@ -101,4 +101,32 @@ class CourseMaterialDownloadTest {
         val binary = ByteArray(24 * 1024) { it.toByte() }
         assertArrayEquals(binary, gateway(binary).downloadCourseMaterial("fileId:42"))
     }
+
+    @Test fun cachedErrorPageDetectionOnlyRejectsPortalFailures() {
+        assertTrue(isMaterialErrorPage(page))
+        assertTrue(isMaterialErrorPage(" ".repeat(4000).plus("<html>VTOP</html>").toByteArray()))
+        assertTrue(!isMaterialErrorPage(pdf))
+        assertTrue(!isMaterialErrorPage(ByteArray(24 * 1024) { it.toByte() }))
+        assertTrue(!isMaterialErrorPage("<h1>HTML examples</h1>".toByteArray()))
+    }
+
+    @Test fun useServerFilenameForOfficeDocumentAndDoNotTreatItAsZip() = runTest {
+        val zip = "PK\u0003\u0004synthetic".toByteArray()
+        val download = gateway(zip, disposition = "attachment; filename*=UTF-8''..%2FWeek%201.pptx")
+            .downloadCourseFile("fileId:101")
+        assertEquals("Week 1.pptx", download.nameFor("Topic"))
+        assertArrayEquals(zip, download.bytes)
+    }
+
+    @Test fun pdfSignatureAndSafeExtensionSurviveMisleadingNamesAndLengthLimit() = runTest {
+        val download = gateway(pdf, disposition = """attachment; filename="notes.bin"""")
+            .downloadCourseFile("fileId:102")
+        assertEquals("notes.pdf", download.nameFor("Week 2"))
+        val longName = gateway(pdf).downloadCourseFile("fileId:103").nameFor("A".repeat(150))
+        assertTrue(longName.endsWith(".pdf") && longName.length <= 120)
+    }
+
+    @Test fun invalidDocumentDoesNotEraseTheMaterialList() {
+        assertTrue(CourseMaterialParser().parse("<div>Maintenance</div>", "ABC") is ParseResult.InvalidDocument)
+    }
 }

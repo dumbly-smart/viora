@@ -302,7 +302,10 @@ class HttpVtopGateway(
         sessionState()
     }
 
-    override suspend fun downloadCourseMaterial(downloadPath: String): ByteArray = withContext(Dispatchers.IO) {
+    override suspend fun downloadCourseMaterial(downloadPath: String): ByteArray =
+        downloadCourseFile(downloadPath).bytes
+
+    override suspend fun downloadCourseFile(downloadPath: String): CourseMaterialDownload = withContext(Dispatchers.IO) {
         val locator = materialLocator(downloadPath)
         val request = if (locator.startsWith("fileId:")) {
             val fileId = locator.removePrefix("fileId:").takeIf(String::isNotBlank)

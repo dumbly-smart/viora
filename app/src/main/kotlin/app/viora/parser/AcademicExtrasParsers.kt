@@ -67,7 +67,13 @@ class CourseMaterialParser {
     fun parse(html: String, courseCode: String, requestedFaculty: String = ""): ParseResult<List<CourseMaterialRecord>> {
         val doc = Jsoup.parse(html); if (VtopDocument.isAuthenticationPage(doc)) return ParseResult.AuthenticationRequired
         val consolidatedRows = doc.select("table#materialTable tbody tr")
-        if (consolidatedRows.isEmpty()) return ParseResult.Success(parseLegacyMaterials(doc, courseCode))
+        if (consolidatedRows.isEmpty()) {
+            val materials = parseLegacyMaterials(doc, courseCode)
+            if (materials.isEmpty() && doc.selectFirst("table#materialTable") == null) {
+                return ParseResult.InvalidDocument("VTOP did not return a course material table")
+            }
+            return ParseResult.Success(materials)
+        }
         val rows = consolidatedRows.mapIndexedNotNull { index, row ->
             val cells = row.select("td")
             if (cells.size < 5) return@mapIndexedNotNull null
@@ -82,6 +88,11 @@ class CourseMaterialParser {
             val title = listOf(module.takeIf(String::isNotBlank)?.let { "Module $it" }, topic).filterNotNull().filter(String::isNotBlank).joinToString(" · ").ifBlank { "Course material ${index + 1}" }
             val postedAt = cells[3].select("div.mt-1 span").getOrNull(1)?.text()?.let { VtopDateParser.dateAndTime(it, "12:00 AM") }
             CourseMaterialRecord(stable("$courseCode-$fileId"), courseCode, title, topic.ifBlank { title }, "fileId:$fileId", postedAt)
+        }
+        if (rows.isEmpty() && requestedFaculty.isBlank() && consolidatedRows.any { it.select("td").size >= 4 }) {
+            val fallback = parseLegacyMaterials(doc, courseCode)
+            if (fallback.isEmpty()) return ParseResult.InvalidDocument("Unrecognized VTOP course download control")
+            return ParseResult.Success(fallback)
         }
         return ParseResult.Success(rows)
     }

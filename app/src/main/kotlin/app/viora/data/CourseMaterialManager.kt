@@ -6,6 +6,9 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import app.viora.database.CourseMaterialEntity
 import app.viora.network.VtopGateway
+import app.viora.network.isMaterialErrorPage
+import app.viora.network.materialMime
+import app.viora.network.nameFor
 import app.viora.storage.VioraFileStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -27,7 +30,7 @@ class CourseMaterialManager(private val context: Context, private val gateway: V
     suspend fun open(material: CourseMaterialEntity, courseName: String, share: Boolean): Result<Unit> = runCatching {
         val downloaded = downloadInternal(material, courseName).getOrThrow()
         val intent = Intent(if (share) Intent.ACTION_SEND else Intent.ACTION_VIEW).apply {
-            type = mime(downloaded.name)
+            type = materialMime(downloaded.name)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             if (share) putExtra(Intent.EXTRA_STREAM, downloaded.uri) else setDataAndType(downloaded.uri, type)
         }
@@ -48,10 +51,9 @@ class CourseMaterialManager(private val context: Context, private val gateway: V
             repeat(3) { attempt ->
                 update(MaterialDownloadState(material.id, "DOWNLOADING", attempt + 1))
                 try {
-                    val bytes = gateway.downloadCourseMaterial(material.downloadPath)
-                    val requestedName = safeName(material.fileName.ifBlank { material.title }, "material-${material.id}", 120)
-                    val safeFile = ensureExtension(requestedName, bytes)
-                    val saved = save(material.id, safeCourse, safeFile, bytes)
+                    val file = gateway.downloadCourseFile(material.downloadPath)
+                    val fallback = material.fileName.ifBlank { material.title }.ifBlank { "material-" + material.id }
+                    val saved = save(material.id, safeCourse, file.nameFor(fallback), file.bytes)
                     update(MaterialDownloadState(material.id, "READY", attempt + 1, saved.bytes))
                     return@withContext saved
                 } catch (error: Throwable) {
@@ -76,7 +78,8 @@ class CourseMaterialManager(private val context: Context, private val gateway: V
         val name = downloads.getString("$materialId.name", null) ?: return null
         return if (stored.startsWith("file:")) {
             val file = File(stored.removePrefix("file:"))
-            if (!file.isFile) null
+            // Old builds cached VTOP pages as READY. Never throw away a real .bin by size alone.
+            if (!file.isFile || !file.hasMaterialContent()) null
             else if (file.canonicalPath.startsWith(fileStore.root.canonicalPath + File.separator)) downloaded(file)
             else fileStore.migrateLegacyMaterial(file, course, name).getOrNull()?.also { migrated ->
                 remember(materialId, "file:${migrated.file.absolutePath}", migrated.file.name, migrated.bytes, course)
@@ -85,6 +88,7 @@ class CourseMaterialManager(private val context: Context, private val gateway: V
             val uri = Uri.parse(stored)
             val bytes = runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
                 ?: return null
+            if (bytes.isEmpty() || isMaterialErrorPage(bytes)) return null
             fileStore.migrateLegacyMaterial(bytes, course, name) {
                 context.contentResolver.delete(uri, null, null) > 0
             }.getOrNull()?.also { migrated ->
@@ -137,30 +141,17 @@ class CourseMaterialManager(private val context: Context, private val gateway: V
     private fun update(state: MaterialDownloadState) { mutableStates.value = mutableStates.value + (state.materialId to state) }
     private fun safeName(value: String, fallback: String, limit: Int): String = value
         .replace(Regex("[\\x00-\\x1f\\x7f/\\\\:*?\"<>|]"), "_").trim().trim('.').take(limit).ifBlank { fallback }
-    private fun mime(name: String) = when (name.substringAfterLast('.', "").lowercase()) {
-        "pdf" -> "application/pdf"
-        "ppt", "pptx" -> "application/vnd.ms-powerpoint"
-        "doc", "docx" -> "application/msword"
-        "xls", "xlsx" -> "application/vnd.ms-excel"
-        "jpg", "jpeg" -> "image/jpeg"
-        "png" -> "image/png"
-        else -> "application/octet-stream"
-    }
-
-    private fun ensureExtension(name: String, bytes: ByteArray): String {
-        if (name.substringAfterLast('.', "").lowercase() in KNOWN_EXTENSIONS) return name
-        val extension = when {
-            bytes.size >= 5 && bytes.copyOfRange(0, 5).contentEquals("%PDF-".toByteArray()) -> "pdf"
-            bytes.size >= 8 && bytes.copyOfRange(0, 8).contentEquals(byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)) -> "png"
-            bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte() -> "jpg"
-            bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte() -> "zip"
-            else -> "bin"
+    private fun File.hasMaterialContent(): Boolean = try {
+        inputStream().use { stream ->
+            val header = ByteArray(8192)
+            val count = stream.read(header)
+            count > 0 && !isMaterialErrorPage(header.copyOf(count))
         }
-        return "$name.$extension"
+    } catch (_: java.io.IOException) {
+        false
     }
 
     private companion object {
         const val LEGACY_COURSE = "Legacy materials"
-        val KNOWN_EXTENSIONS = setOf("pdf", "ppt", "pptx", "doc", "docx", "xls", "xlsx", "zip", "jpg", "jpeg", "png", "mp4")
     }
 }
