@@ -3,10 +3,15 @@ package app.viora.data
 import app.viora.database.*
 import app.viora.network.AuthenticationException
 import app.viora.network.VtopGateway
+import app.viora.domain.AcademicDayKind
+import app.viora.domain.ExamCalendarDate
+import app.viora.domain.finalExamDates
+import app.viora.domain.kind
 import app.viora.domain.sameCourseCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import java.io.IOException
+import java.time.LocalDate
 import java.time.ZoneId
 
 class AcademicExtrasRepository(private val dao: AcademicDao, private val gateway: VtopGateway, private val clock: () -> Long = System::currentTimeMillis) {
@@ -18,7 +23,20 @@ class AcademicExtrasRepository(private val dao: AcademicDao, private val gateway
         return runCatching {
             val resourceFailures = mutableListOf<Throwable>()
             runCatching { gateway.academicCalendar(semesterId) }
-                .onSuccess { records -> dao.replaceCalendar(semesterId, records.map { AcademicCalendarEntity(semesterId, it.id, it.date.toEpochDay(), it.title, it.dayType, now) }) }
+                .onSuccess { records ->
+                    val fresh = records.map {
+                        AcademicCalendarEntity(semesterId, it.id, it.date.toEpochDay(), it.title, it.dayType, now)
+                    }
+                    // VTOP sometimes returns only notices after registration.
+                    // Retain this term's FAT evidence, not stale calendar entries.
+                    val rows = if (fresh.none { it.asCalendarDay().kind() in teachingOrExamDays }) {
+                        val savedFat = dao.calendarSnapshot(semesterId).filter {
+                            finalExamDates(emptyList(), listOf(it.asCalendarDay()), ZONE) != null
+                        }
+                        (fresh + savedFat).distinctBy { it.id }
+                    } else fresh
+                    dao.replaceCalendar(semesterId, rows)
+                }
                 .onFailure { resourceFailures += it.continuableFailure() }
             runCatching { gateway.classMessages() }
                 .onSuccess { records ->
@@ -56,10 +74,17 @@ class AcademicExtrasRepository(private val dao: AcademicDao, private val gateway
         }
     }
 
+    private fun AcademicCalendarEntity.asCalendarDay() =
+        ExamCalendarDate(LocalDate.ofEpochDay(dateEpochDay), title, dayType)
+
     private fun Throwable.continuableFailure(): Throwable = apply {
         // Verification requires the user; do not keep fetching optional pages.
         if (this is CancellationException || this is AuthenticationException && verificationRequired) throw this
     }
 
-    companion object { const val RESOURCE = "academic-extras"; private val ZONE = ZoneId.of("Asia/Kolkata") }
+    companion object {
+        const val RESOURCE = "academic-extras"
+        private val ZONE = ZoneId.of("Asia/Kolkata")
+        private val teachingOrExamDays = setOf(AcademicDayKind.INSTRUCTIONAL, AcademicDayKind.EXAM)
+    }
 }
