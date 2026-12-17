@@ -52,6 +52,30 @@ class CurrentSemesterResolverTest {
         assertEquals(fall.id, resolver.resolve(listOf(fall, previous), setOf(fall.id), fall.id).selectedId)
     }
 
+    @Test fun `first setup uses the confirmed winter start with no winter calendar`() = runTest {
+        val options = listOf(fall, winter)
+        val before = resolverOn(LocalDate.of(2026, 11, 30))
+        assertEquals(fall.id, before.resolve(options, emptySet(), null).selectedId)
+        val start = resolverOn(LocalDate.of(2026, 12, 2))
+        assertEquals(winter.id, start.resolve(options, emptySet(), null).selectedId)
+    }
+
+    @Test fun `a historical FAT without an end marker cannot override a started winter on first setup`() = runTest {
+        val today = LocalDate.of(2026, 12, 17)
+        val oldFat = AcademicCalendarRecord("fat", today.minusWeeks(3), "FAT examinations commence", "Exam day")
+        val resolver = resolverOn(today, mapOf(fall.id to listOf(oldFat)))
+        assertEquals(winter.id, resolver.resolve(listOf(winter, fall), emptySet(), null).selectedId)
+        val ongoing = resolverOn(today, mapOf(fall.id to listOf(oldFat.copy(date = today))))
+        assertEquals(fall.id, ongoing.resolve(listOf(winter, fall), emptySet(), null).selectedId)
+    }
+
+    @Test fun `first setup respects a later calendar start for the selected program`() = runTest {
+        val today = LocalDate.of(2026, 12, 2)
+        val start = AcademicCalendarRecord("start", today.plusWeeks(1), "Commencement of classes", "Instructional Day")
+        val resolver = resolverOn(today, mapOf(winter.id to listOf(start)))
+        assertEquals(fall.id, resolver.resolve(listOf(fall, winter), emptySet(), null).selectedId)
+    }
+
     @Test fun `selects a term starting tomorrow when the saved calendar has no FAT closing marker`() = runTest {
         val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
             error("Unexpected gateway call")

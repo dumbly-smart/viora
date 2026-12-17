@@ -85,27 +85,34 @@ class CurrentSemesterResolver(
         // On first setup use the latest term that has started, while
         // giving an ongoing FAT in the immediately preceding term priority.
         var active: String? = null
+        var fallback: String? = null
         for (option in ordered) {
             val calendar = calendar(option.id).orEmpty()
-            val begins = instructionDate(calendar)
+            val begins = instructionDate(calendar, option.name)
             if (begins != null && begins > today) continue
+            if (fallback == null) fallback = option.id
             val personalExams = if (finalExamDates(emptyList(), calendar, zone) == null) exams(option.id, zone).orEmpty()
                 else emptyList()
             val final = finalExamDates(personalExams, calendar, zone)
             val fatEnd = programFatCompletionMillis(personalExams, calendar, zone)
-            if (final != null && today >= final.first && (fatEnd == null || now < fatEnd)) {
+            // Once a newer term has begun, old FAT rows with no closing
+            // marker are not evidence that exams are still in progress.
+            val ongoingFat = if (fatEnd != null) now < fatEnd
+                else active == null || (final != null && today <= final.second)
+            if (final != null && today >= final.first && ongoingFat) {
                 active = option.id
                 break
             }
             if (active != null) break
             if (begins != null && (final == null || today < final.first)) active = option.id
         }
-        val selected = active ?: ids.first()
+        val selected = active ?: fallback ?: ids.first()
         return SemesterSelection(selected, active != null && cachedIds.isNotEmpty() && selected !in cachedIds)
     }
 
-    private fun instructionDate(calendar: List<ExamCalendarDate>): LocalDate? =
+    private fun instructionDate(calendar: List<ExamCalendarDate>, semesterName: String): LocalDate? =
         semesterInstructionStart(calendar)
+            ?: confirmedInstructionStart(semesterName)
             ?: calendar.filter { it.kind() == AcademicDayKind.INSTRUCTIONAL }.minOfOrNull { it.date }
 
     private suspend fun calendar(id: String): List<ExamCalendarDate>? = try {
