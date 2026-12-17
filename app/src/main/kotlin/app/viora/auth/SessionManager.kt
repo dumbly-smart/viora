@@ -25,17 +25,16 @@ class SessionManager(
     private val gateway: VtopGateway,
     private val credentials: CredentialStore,
 ) {
-    suspend fun ensureActive(forceReauthenticate: Boolean = false): SessionResolution = authenticationMutex.withLock {
+    suspend fun ensureActive(): SessionResolution = authenticationMutex.withLock {
         try {
-            val state = if (forceReauthenticate) SessionState.Missing else try {
+            val state = try {
                 gateway.sessionState()
-            } catch (_: AuthenticationException) {
-                SessionState.Missing
+            } catch (error: AuthenticationException) {
+                if (error.verificationRequired) SessionState.VerificationRequired else SessionState.Missing
             }
             when (state) {
                 SessionState.Active -> SessionResolution.Ready
-                is SessionState.CaptchaRequired -> SessionResolution.RecoveryPending
-                SessionState.VerificationRequired -> SessionResolution.VerificationRequired
+                is SessionState.CaptchaRequired, SessionState.VerificationRequired -> SessionResolution.VerificationRequired
                 SessionState.Missing -> silentlySignIn()
             }
         } catch (_: IOException) {
@@ -48,23 +47,31 @@ class SessionManager(
         var resolution = ensureActive()
         if (resolution != SessionResolution.Ready) return SessionRefreshResult(resolution)
         var resources = refresh()
+        if (resources.needsVerification()) return SessionRefreshResult(SessionResolution.VerificationRequired, resources)
         if (resources.none { it.exceptionOrNull() is AuthenticationException }) return SessionRefreshResult(resolution, resources)
-        resolution = ensureActive(forceReauthenticate = true)
+        // A stale page or another sync refreshing the session is not proof of expiry.
+        resolution = ensureActive()
         if (resolution != SessionResolution.Ready) return SessionRefreshResult(resolution, resources)
         resources = refresh()
         return SessionRefreshResult(
-            if (resources.any { it.exceptionOrNull() is AuthenticationException }) SessionResolution.RecoveryPending else SessionResolution.Ready,
+            when {
+                resources.needsVerification() -> SessionResolution.VerificationRequired
+                resources.any { it.exceptionOrNull() is AuthenticationException } -> SessionResolution.RecoveryPending
+                else -> SessionResolution.Ready
+            },
             resources,
         )
     }
+
+    private fun List<Result<Unit>>.needsVerification() =
+        any { (it.exceptionOrNull() as? AuthenticationException)?.verificationRequired == true }
 
     private suspend fun silentlySignIn(): SessionResolution {
         val saved = credentials.load() ?: return SessionResolution.SignInRequired
         return try {
             when (gateway.login(saved.username, saved.password)) {
                 SessionState.Active -> SessionResolution.Ready
-                is SessionState.CaptchaRequired -> SessionResolution.RecoveryPending
-                SessionState.VerificationRequired -> SessionResolution.VerificationRequired
+                is SessionState.CaptchaRequired, SessionState.VerificationRequired -> SessionResolution.VerificationRequired
                 SessionState.Missing -> SessionResolution.SignInRequired
             }
         } finally {

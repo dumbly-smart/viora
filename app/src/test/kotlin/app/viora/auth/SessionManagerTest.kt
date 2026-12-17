@@ -19,6 +19,7 @@ class SessionManagerTest {
         var reads = 0
         val result = manager.refreshResources {
             reads++
+            if (reads == 1) gateway.expire()
             listOf(if (reads == 1) Result.failure(app.viora.network.AuthenticationException()) else Result.success(Unit))
         }
         assertEquals(SessionResolution.Ready, result.resolution)
@@ -31,7 +32,7 @@ class SessionManagerTest {
         val gateway = FakeGateway(SessionState.Active, SessionState.Active)
         val manager = SessionManager(gateway, FakeCredentials("synthetic", "synthetic".toCharArray()))
         var reads = 0
-        val result = manager.refreshResources { reads++; listOf(Result.failure(app.viora.network.AuthenticationException())) }
+        val result = manager.refreshResources { reads++; gateway.expire(); listOf(Result.failure(app.viora.network.AuthenticationException())) }
         assertEquals(SessionResolution.RecoveryPending, result.resolution)
         assertEquals(2, reads)
         assertEquals(1, gateway.loginCalls)
@@ -44,10 +45,10 @@ class SessionManagerTest {
         assertEquals(1, gateway.loginCalls)
     }
 
-    @Test fun `exhausted captcha stays retryable without requesting credentials`() = runTest {
+    @Test fun `exhausted captcha needs user verification without requesting credentials`() = runTest {
         val gateway = FakeGateway(SessionState.Missing, SessionState.CaptchaRequired("data:image/png;base64,synthetic"))
         val store = FakeCredentials("synthetic", "synthetic".toCharArray())
-        assertEquals(SessionResolution.RecoveryPending, SessionManager(gateway, store).ensureActive())
+        assertEquals(SessionResolution.VerificationRequired, SessionManager(gateway, store).ensureActive())
         assertEquals(1, gateway.loginCalls)
         assertTrue(store.loadedPasswordDestroyed())
     }
@@ -108,6 +109,37 @@ class SessionManagerTest {
         assertEquals(0, gateway.loginCalls)
     }
 
+    @Test fun `stale resource response cannot destroy a live session or force a sign in`() = runTest {
+        val gateway = FakeGateway(SessionState.Active)
+        var reads = 0
+        val result = SessionManager(gateway, FakeCredentials()).refreshResources {
+            reads++
+            listOf(if (reads == 1) Result.failure(app.viora.network.AuthenticationException()) else Result.success(Unit))
+        }
+        assertEquals(SessionResolution.Ready, result.resolution)
+        assertEquals(2, reads)
+        assertEquals(0, gateway.loginCalls)
+    }
+
+    @Test fun `existing challenge is surfaced without a login attempt`() = runTest {
+        val gateway = FakeGateway(SessionState.CaptchaRequired("synthetic"))
+        val result = SessionManager(gateway, FakeCredentials("synthetic", charArrayOf('a'))).ensureActive()
+        assertEquals(SessionResolution.VerificationRequired, result)
+        assertEquals(0, gateway.loginCalls)
+    }
+
+    @Test fun `mandatory action during reads stops replay and login`() = runTest {
+        val gateway = FakeGateway(SessionState.Active)
+        var reads = 0
+        val result = SessionManager(gateway, FakeCredentials("sample", charArrayOf('a'))).refreshResources {
+            reads++
+            listOf(Result.failure(app.viora.network.AuthenticationException(verificationRequired = true)))
+        }
+        assertEquals(SessionResolution.VerificationRequired, result.resolution)
+        assertEquals(1, reads)
+        assertEquals(0, gateway.loginCalls)
+    }
+
     private class FakeGateway(
         private val initial: SessionState,
         private val loginResult: SessionState = SessionState.Missing,
@@ -115,6 +147,7 @@ class SessionManagerTest {
     ) : VtopGateway {
         var loginCalls = 0
         private var current = initial
+        fun expire() { current = SessionState.Missing }
         override suspend fun sessionState() = sessionError?.let { throw it } ?: current
         override suspend fun login(username: String, password: CharArray): SessionState {
             loginCalls++
