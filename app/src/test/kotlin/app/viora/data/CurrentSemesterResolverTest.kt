@@ -1,26 +1,38 @@
 package app.viora.data
 
+import app.viora.model.ClassSlot
+import app.viora.model.ClassType
+import app.viora.model.Course
 import app.viora.network.*
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
 import java.lang.reflect.Proxy
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.ZoneId
 
 class CurrentSemesterResolverTest {
     private val fall = SemesterOption("2026-ODD", "Fall Semester 2026-27")
     private val winter = SemesterOption("2026-EVEN", "Winter Semester 2026-27")
 
+    private val published = TimetableSnapshot(
+        listOf(Course("course", "TEST", "Synthetic course", "")),
+        listOf(ClassSlot("slot", "course", DayOfWeek.MONDAY, LocalTime.of(9, 0), LocalTime.of(9, 50), "", ClassType.THEORY)),
+    )
+
     private fun resolverOn(
         today: LocalDate,
         calendars: Map<String, List<AcademicCalendarRecord>> = emptyMap(),
+        grid: (String) -> TimetableSnapshot = { published },
     ): CurrentSemesterResolver {
         val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
             error("Unexpected gateway call")
         } as VtopGateway
         val gateway = object : VtopGateway by unused {
+            override suspend fun timetable(semesterId: String) = grid(semesterId)
             override suspend fun exams(semesterId: String): List<ExamRecord> = emptyList()
             override suspend fun academicCalendar(semesterId: String) = calendars[semesterId].orEmpty()
         }
@@ -76,7 +88,7 @@ class CurrentSemesterResolverTest {
         assertEquals(fall.id, resolver.resolve(listOf(fall, winter), emptySet(), null).selectedId)
     }
 
-    @Test fun `a closed fall FAT does not force winter before the program preload day`() = runTest {
+    @Test fun `a published winter grid is available after fall FAT before instruction begins`() = runTest {
         val start = LocalDate.of(2026, 12, 9)
         val calendars = mapOf(
             fall.id to listOf(AcademicCalendarRecord("fat", start.minusWeeks(2), "FAT examinations conclude", "Exam day")),
@@ -85,7 +97,7 @@ class CurrentSemesterResolverTest {
         val options = listOf(fall, winter)
         suspend fun select(daysBefore: Long) = resolverOn(start.minusDays(daysBefore), calendars)
             .resolve(options, setOf(fall.id), fall.id).selectedId
-        assertEquals(fall.id, select(2))
+        assertEquals(winter.id, select(2))
         assertEquals(winter.id, select(1))
         assertEquals(winter.id, select(0))
     }
@@ -119,12 +131,66 @@ class CurrentSemesterResolverTest {
         assertEquals("actual-id", resolver.resolve(parsed.value, setOf("old"), "old").selectedId)
     }
 
+    @Test fun `winter to fall switches only after the last FAT day and a personal grid`() = runTest {
+        val last = LocalDate.of(2027, 5, 8)
+        val next = SemesterOption("next-fall", "Fall Semester 2027-28")
+        val options = listOf(winter, next)
+        val calendars = mapOf(winter.id to listOf(
+            AcademicCalendarRecord("end", last, "FAT examinations conclude at 1:00 PM", "Exam day"),
+        ))
+        val reads = mutableListOf<String>()
+        suspend fun select(date: LocalDate, snapshot: TimetableSnapshot) = resolverOn(date, calendars) {
+            reads += it
+            snapshot
+        }.resolve(options, setOf(winter.id), winter.id)
+        assertEquals(winter.id, select(last, published).selectedId)
+        assertTrue(reads.isEmpty())
+        val after = last.plusDays(1)
+        assertEquals(winter.id, select(after, published.copy(slots = emptyList())).selectedId)
+        assertEquals(winter.id, select(after, published.copy(courses = emptyList())).selectedId)
+        assertEquals(next.id, select(after, published).selectedId)
+        assertEquals(listOf(next.id, next.id, next.id), reads)
+    }
+
+    @Test fun `validated candidate is persisted once before auto selection`() = runTest {
+        val events = mutableListOf<String>()
+        val resolver = resolverOn(LocalDate.of(2026, 12, 17)) { events += "read:$it"; published }
+        val result = resolver.resolve(listOf(fall, winter), setOf(fall.id), fall.id) { term, grid ->
+            assertSame(published, grid)
+            events += "save:${term.id}"
+        }
+        assertEquals(listOf("read:${winter.id}", "save:${winter.id}"), events)
+        assertTrue(result.timetablePrefetched)
+        assertEquals(winter.id, result.selectedId)
+    }
+
+    @Test fun `a failed winter grid read never replaces the saved semester`() = runTest {
+        val options = listOf(fall, winter)
+        val today = LocalDate.of(2026, 12, 17)
+        val failed = resolverOn(today) { throw IOException("Synthetic VTOP failure") }
+        val failure = runCatching { failed.resolve(options, setOf(fall.id), fall.id) }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        val unpublished = resolverOn(today) { throw TimetableUnavailableException("No grid") }
+        assertEquals(fall.id, unpublished.resolve(options, setOf(fall.id), fall.id).selectedId)
+        val expired = resolverOn(today) { throw AuthenticationException() }
+        val error = runCatching { expired.resolve(options, setOf(fall.id), fall.id) }.exceptionOrNull()
+        assertTrue(error is AuthenticationException)
+    }
+
+    @Test fun `missing closing marker cannot bypass a remaining FAT date`() = runTest {
+        val today = LocalDate.of(2026, 12, 17)
+        val upcoming = AcademicCalendarRecord("fat", today.plusDays(1), "Final examination", "Exam day")
+        val resolver = resolverOn(today, mapOf(fall.id to listOf(upcoming))) { error("FAT still active") }
+        assertEquals(fall.id, resolver.resolve(listOf(fall, winter), setOf(fall.id), fall.id).selectedId)
+    }
+
     @Test fun `selects a term starting tomorrow when the saved calendar has no FAT closing marker`() = runTest {
         val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
             error("Unexpected gateway call")
         } as VtopGateway
         val today = LocalDate.of(2026, 12, 1)
         val gateway = object : VtopGateway by unused {
+            override suspend fun timetable(semesterId: String) = published
             override suspend fun exams(semesterId: String): List<ExamRecord> = emptyList()
             override suspend fun academicCalendar(semesterId: String): List<AcademicCalendarRecord> =
                 if (semesterId == "winter") listOf(AcademicCalendarRecord("start", today.plusDays(1), "Commencement of classes", "Instructional Day"))
@@ -154,6 +220,7 @@ class CurrentSemesterResolverTest {
             error("Unexpected gateway call")
         } as VtopGateway
         val gateway = object : VtopGateway by unused {
+            override suspend fun timetable(semesterId: String) = published
             override suspend fun exams(semesterId: String): List<ExamRecord> = throw IOException("Synthetic network failure")
             override suspend fun academicCalendar(semesterId: String): List<AcademicCalendarRecord> = throw IOException("Synthetic network failure")
         }
@@ -170,6 +237,7 @@ class CurrentSemesterResolverTest {
         val finalDay = LocalDate.of(2026, 11, 20)
         var nextStart = finalDay.plusDays(10)
         val gateway = object : VtopGateway by unused {
+            override suspend fun timetable(semesterId: String) = published
             override suspend fun exams(semesterId: String): List<ExamRecord> = emptyList()
             override suspend fun academicCalendar(semesterId: String): List<AcademicCalendarRecord> =
                 if (semesterId == "current") listOf(AcademicCalendarRecord("fat", finalDay, "FAT examinations conclude", "Exam day"))
@@ -198,6 +266,7 @@ class CurrentSemesterResolverTest {
         val programDay = personalDay.plusDays(3)
         var finalNote = "FAT examinations conclude at 6:30 PM"
         val gateway = object : VtopGateway by unused {
+            override suspend fun timetable(semesterId: String) = published
             override suspend fun exams(semesterId: String) = listOf(
                 ExamRecord("fat", "CSE1001", "Synthetic Course", "FAT", personalDay.atTime(9, 0), personalDay.atTime(12, 0), "", "")
             )
@@ -213,7 +282,8 @@ class CurrentSemesterResolverTest {
 
         assertEquals("current", resolve(personalDay, 13))
         assertEquals("current", resolve(programDay, 18, 29))
-        assertEquals("next", resolve(programDay, 18, 30))
+        assertEquals("current", resolve(programDay, 23, 59))
+        assertEquals("next", resolve(programDay.plusDays(1), 0))
         for (note in listOf("FAT examinations commence", "Final examination")) {
             finalNote = note
             assertEquals("current", resolve(programDay.plusDays(1), 12))
@@ -226,6 +296,7 @@ class CurrentSemesterResolverTest {
         } as VtopGateway
         val today = LocalDate.of(2026, 11, 19)
         val gateway = object : VtopGateway by unused {
+            override suspend fun timetable(semesterId: String) = published
             override suspend fun exams(semesterId: String): List<ExamRecord> =
                 if (semesterId == "current") listOf(
                     ExamRecord("fat", "CSE1001", "Synthetic Course", "FAT", today.atTime(9, 0), today.atTime(12, 0), "", "")

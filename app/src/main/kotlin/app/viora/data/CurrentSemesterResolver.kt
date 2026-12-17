@@ -11,6 +11,8 @@ import app.viora.domain.programFatCompletionMillis
 import app.viora.domain.semesterInstructionStart
 import app.viora.network.AuthenticationException
 import app.viora.network.SemesterOption
+import app.viora.network.TimetableSnapshot
+import app.viora.network.TimetableUnavailableException
 import app.viora.network.VtopGateway
 import java.io.IOException
 import java.time.Instant
@@ -19,20 +21,17 @@ import java.time.ZoneId
 
 private val regularTerm = Regex("""(fall|monsoon|winter)(?:semester|sem)?(\d{4})(?:\d{2}|\d{4})""")
 
-// The VTOP dropdown can show Fall before Winter within one academic year.
-// Keep opaque VTOP IDs and unrelated options in their original positions.
+// VTOP does not guarantee chronological dropdown order. Sort the matching
+// regular terms only; leave unfamiliar programs in their original positions.
 private fun rolloverOrder(options: List<SemesterOption>): List<SemesterOption> {
-    val ordered = options.toMutableList()
-    val fallIndices = mutableMapOf<String, Int>()
-    options.forEachIndexed { index, option ->
+    val terms = options.mapIndexedNotNull { index, option ->
         val name = option.name.lowercase().filter(Char::isLetterOrDigit)
-        val (term, year) = regularTerm.matchEntire(name)?.destructured ?: return@forEachIndexed
-        if (term == "winter") {
-            fallIndices.remove(year)?.let { java.util.Collections.swap(ordered, it, index) }
-        } else {
-            fallIndices[year] = index
-        }
+        val (term, year) = regularTerm.matchEntire(name)?.destructured ?: return@mapIndexedNotNull null
+        index to (year.toInt() * 2 + if (term == "winter") 1 else 0)
     }
+    val ordered = options.toMutableList()
+    val newest = terms.sortedByDescending { it.second }
+    terms.forEachIndexed { position, (index, _) -> ordered[index] = options[newest[position].first] }
     return ordered
 }
 
@@ -48,6 +47,7 @@ class CurrentSemesterResolver(
         explicitlySelectedId: String? = null,
         cachedCalendar: List<ExamCalendarDate> = emptyList(),
         cachedExams: List<ExamWindow> = emptyList(),
+        persistTimetable: (suspend (SemesterOption, TimetableSnapshot) -> Unit)? = null,
     ): SemesterSelection {
         val ordered = rolloverOrder(options)
         val ids = ordered.map { it.id }
@@ -61,24 +61,31 @@ class CurrentSemesterResolver(
         if (savedIndex > 0 && savedId != null) {
             val calendar = calendar(savedId) ?: cachedCalendar
             val exams = exams(savedId, zone) ?: cachedExams
-            val fatEnd = programFatCompletionMillis(exams, calendar, zone)
-            if (fatEnd != null && now < fatEnd) return SemesterSelection(savedId, false)
+            val lastFatDay = finalExamDates(exams, calendar, zone)?.second
+            if (lastFatDay != null && today <= lastFatDay) return SemesterSelection(savedId, false)
+            val programEnded = programFatCompletionMillis(exams, calendar, zone)?.let { now >= it } == true
 
-            var fallback: String? = null
             for (option in ordered.take(savedIndex)) {
                 val candidate = calendar(option.id).orEmpty()
                 val candidateEnd = programFatCompletionMillis(emptyList(), candidate, zone)
                 if (candidateEnd != null && now >= candidateEnd) continue
 
-                val confirmed = confirmedInstructionStart(option.name)
-                val begins = semesterInstructionStart(candidate) ?: confirmed
-                if (begins != null && begins <= today.plusDays(1)) return SemesterSelection(option.id, true)
-
-                // Preserve the nearest post-FAT fallback for unknown terms,
-                // but don't preload a confirmed Winter term more than a day early.
-                if (fatEnd != null) fallback = option.id.takeIf { confirmed == null }
+                // With no official finish, require affirmative evidence of
+                // the next term's start. A dropdown entry alone isn't enough.
+                if (!programEnded) {
+                    val begins = semesterInstructionStart(candidate) ?: confirmedInstructionStart(option.name)
+                    if (begins == null || begins > today.plusDays(1)) continue
+                }
+                val grid = try {
+                    gateway.timetable(option.id)
+                } catch (_: TimetableUnavailableException) {
+                    continue
+                }
+                if (grid.courses.isEmpty() || grid.slots.isEmpty()) continue
+                persistTimetable?.invoke(option, grid)
+                return SemesterSelection(option.id, true, timetablePrefetched = persistTimetable != null)
             }
-            return SemesterSelection(fallback ?: savedId, fallback != null)
+            return SemesterSelection(savedId, false)
         }
 
         // On first setup use the latest term that has started, while
@@ -93,12 +100,9 @@ class CurrentSemesterResolver(
             val personalExams = if (finalExamDates(emptyList(), calendar, zone) == null) exams(option.id, zone).orEmpty()
                 else emptyList()
             val final = finalExamDates(personalExams, calendar, zone)
-            val fatEnd = programFatCompletionMillis(personalExams, calendar, zone)
             // Once a newer term has begun, old FAT rows with no closing
             // marker are not evidence that exams are still in progress.
-            val ongoingFat = if (fatEnd != null) now < fatEnd
-                else active == null || (final != null && today <= final.second)
-            if (final != null && today >= final.first && ongoingFat) {
+            if (final != null && today in final.first..final.second) {
                 active = option.id
                 break
             }
@@ -146,6 +150,9 @@ internal suspend fun resolveCurrentSemester(
         },
         cachedExams = saved?.let { dao.examSnapshot(it) }.orEmpty().map {
             ExamWindow(it.startsEpochMillis, it.endsEpochMillis, it.examType)
+        },
+        persistTimetable = { term, snapshot ->
+            graph.timetable.refresh(term.id, term.name, snapshot).getOrThrow()
         },
     )
 }
