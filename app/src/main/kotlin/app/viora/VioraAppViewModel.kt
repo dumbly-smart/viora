@@ -1,5 +1,6 @@
 package app.viora
 
+import android.content.SharedPreferences
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -19,8 +20,9 @@ import app.viora.domain.AttendanceCalculator
 import app.viora.network.SemesterOption
 import app.viora.network.CalendarGroup
 import app.viora.network.SessionState
-import app.viora.network.AuthenticationException
-import app.viora.sync.SyncOutcome
+import app.viora.sync.SyncRecovery
+import app.viora.sync.syncRecovery
+import app.viora.sync.RECOVERY_DELAY_MINUTES
 import app.viora.sync.VioraSyncScheduler
 import app.viora.sync.SyncDiagnosticsSnapshot
 import app.viora.widget.NextClassWidgetProvider
@@ -147,9 +149,7 @@ class VioraAppViewModel(
         VioraUiState(configured = graph.settings.getBoolean(VioraGraph.KEY_CONFIGURED, false), deadlineNotifications = graph.settings.getBoolean("notify_deadlines", true), examNotifications = graph.settings.getBoolean("notify_exams", true), attendanceTarget = ATTENDANCE_TARGET, quietHours = graph.settings.getBoolean("quiet_hours", true), downloadStorageBytes = graph.materialManager.storageBytes(), syncHours = graph.settings.getInt("sync_hours", 6), classCheckIns = loadClassCheckIns()),
     )
     val state: StateFlow<VioraUiState> = mutableState.asStateFlow()
-    private var sessionRecoveryJob: Job? = null
     private var foregroundSyncJob: Job? = null
-    private var recoveryAttempts = 0
     private var signingOut = false
     private var timetableObservation: Job? = null
     private var attendanceObservation: Job? = null
@@ -158,7 +158,33 @@ class VioraAppViewModel(
     private var resultsObservation: Job? = null
     private var extrasObservation: Job? = null
 
+    private val recoveryListener = SharedPreferences.OnSharedPreferenceChangeListener { settings, key ->
+        val current = state.value
+        if (current.configured && !signingOut) {
+            when (key) {
+                VioraSyncScheduler.ACTION_KEY -> {
+                    scheduler.pendingNotice()?.let(::requireSignIn)
+                    if (settings.getString(key, null) == SyncRecovery.NONE.name &&
+                        (current.error == RETRY_NOTICE || current.error == MISSING_SEMESTER_NOTICE)
+                    ) {
+                        mutableState.update { it.copy(error = null, syncMessage = null) }
+                    }
+                }
+                // A worker can finish persisting a new timetable before it updates the active ID.
+                VioraGraph.KEY_SEMESTER_ID -> if (!current.loading &&
+                    settings.getString(key, null) != current.activeSemester?.id
+                ) observeSavedSemester()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        graph.settings.unregisterOnSharedPreferenceChangeListener(recoveryListener)
+        super.onCleared()
+    }
+
     init {
+        graph.settings.registerOnSharedPreferenceChangeListener(recoveryListener)
         graph.settings.edit().putInt("attendance_target", ATTENDANCE_TARGET).apply()
         mutableState.update { it.copy(calendarGroupId = graph.settings.getString(VioraGraph.KEY_CALENDAR_GROUP, null)) }
         viewModelScope.launch {
@@ -193,7 +219,7 @@ class VioraAppViewModel(
         refreshDiagnostics()
         if (state.value.configured) {
             observeSavedSemester()
-            restoreSessionAndLoad()
+            scheduler.pendingNotice()?.let(::requireSignIn) ?: restoreSessionAndLoad()
         }
     }
 
@@ -217,7 +243,7 @@ class VioraAppViewModel(
                     SessionState.Active -> {
                         if (snapshot.rememberLogin) graph.credentials.save(snapshot.username.trim(), password)
                         else graph.credentials.clear()
-                        graph.settings.edit().putBoolean(VioraGraph.KEY_CONFIGURED, true).commit()
+                        graph.settings.edit().remove(VioraSyncScheduler.ACTION_KEY).putBoolean(VioraGraph.KEY_CONFIGURED, true).commit()
                         mutableState.update {
                             it.copy(configured = true, reauthRequired = false, password = "", loading = false)
                         }
@@ -270,7 +296,7 @@ class VioraAppViewModel(
                     SessionState.Active -> {
                         if (snapshot.rememberLogin) graph.credentials.save(snapshot.username.trim(), password)
                         else graph.credentials.clear()
-                        graph.settings.edit().putBoolean(VioraGraph.KEY_CONFIGURED, true).commit()
+                        graph.settings.edit().remove(VioraSyncScheduler.ACTION_KEY).putBoolean(VioraGraph.KEY_CONFIGURED, true).commit()
                         mutableState.update {
                             it.copy(configured = true, reauthRequired = false, password = "", loading = false, captchaImageDataUri = null, captchaAnswer = "")
                         }
@@ -308,8 +334,9 @@ class VioraAppViewModel(
 
     fun refresh() {
         if (state.value.loading || signingOut) return
-        sessionRecoveryJob?.cancel()
-        if (graph.settings.getString(VioraGraph.KEY_MANUAL_SEMESTER_ID, null) == null) {
+        scheduler.pendingNotice()?.let { requireSignIn(it); return }
+        val manualId = graph.settings.getString(VioraGraph.KEY_MANUAL_SEMESTER_ID, null)
+        if (manualId == null || state.value.semesters.none { it.id == manualId }) {
             restoreSessionAndLoad()
             return
         }
@@ -321,14 +348,14 @@ class VioraAppViewModel(
     }
 
     fun beginReauthentication() {
-        sessionRecoveryJob?.cancel()
+        scheduler.cancelRecovery()
         foregroundSyncJob?.cancel()
         mutableState.update { it.copy(configured = false, loading = false, password = "", error = null, captchaImageDataUri = null, captchaAnswer = "") }
     }
     fun logout() {
         if (signingOut) return
         signingOut = true
-        sessionRecoveryJob?.cancel()
+        scheduler.cancelRecovery()
         foregroundSyncJob?.cancel()
         viewModelScope.launch {
             try {
@@ -399,8 +426,8 @@ class VioraAppViewModel(
         viewModelScope.launch {
             when (runCatching { graph.gateway.importInteractiveSession(cookieHeader) }.getOrNull()) {
                 SessionState.Active -> {
-                    graph.settings.edit().putBoolean(VioraGraph.KEY_CONFIGURED, true).commit()
-                    mutableState.update { it.copy(configured = true, interactiveVerification = false, loading = false, password = "") }
+                    graph.settings.edit().remove(VioraSyncScheduler.ACTION_KEY).putBoolean(VioraGraph.KEY_CONFIGURED, true).commit()
+                    mutableState.update { it.copy(configured = true, reauthRequired = false, interactiveVerification = false, loading = false, password = "") }
                     loadSemestersAndRefresh()
                 }
                 else -> mutableState.update { it.copy(loading = false, error = "Verification did not create a VTOP session yet") }
@@ -533,10 +560,9 @@ class VioraAppViewModel(
         foregroundSyncJob = viewModelScope.launch {
             when (graph.sessions.ensureActive()) {
                 SessionResolution.Ready -> { mutableState.update { it.copy(reauthRequired = false) }; loadSemestersAndRefresh() }
-                SessionResolution.SignInRequired -> requireSignIn("Sign in again to resume synchronization")
-                SessionResolution.VerificationRequired -> requireSignIn("VTOP requires interactive verification")
-                SessionResolution.RecoveryPending -> scheduleSessionRecovery()
-                SessionResolution.Unavailable -> { useCachedDataAfterConnectionFailure(); scheduleSessionRecovery() }
+                SessionResolution.SignInRequired -> recoverSync(SyncRecovery.SIGN_IN)
+                SessionResolution.VerificationRequired -> recoverSync(SyncRecovery.VERIFY)
+                SessionResolution.RecoveryPending, SessionResolution.Unavailable -> recoverSync(SyncRecovery.RETRY)
             }
         }
     }
@@ -569,29 +595,24 @@ class VioraAppViewModel(
         return semester
     }
 
-    private fun useCachedDataAfterConnectionFailure() {
-        val savedId = graph.settings.getString(VioraGraph.KEY_SEMESTER_ID, null)
-        val savedName = graph.settings.getString(VioraGraph.KEY_SEMESTER_NAME, null)
-        if (savedId != null) {
-            val semester = SemesterOption(savedId, savedName ?: savedId)
-            observeTimetable(savedId)
-            observeAttendance(savedId)
-            observeAssignments(savedId)
-            observeExams(savedId)
-            observeResults(savedId)
-            observeExtras(savedId)
-            mutableState.update { it.copy(activeSemester = semester, loading = false, syncMessage = "Showing cached data", error = "VTOP could not be reached. Tap Sync to retry.") }
-        } else {
-            mutableState.update { it.copy(loading = false, syncMessage = null, error = "VTOP could not be reached. Check your connection and try again.") }
-        }
-    }
-
     private suspend fun loadSemestersAndRefresh() {
         runCatching {
             val options = graph.gateway.semesters()
             options to app.viora.data.resolveCurrentSemester(graph, options)
         }
             .onSuccess { (options, decision) ->
+                if (decision.savedSemesterUnavailable) {
+                    observeSavedSemester()
+                    scheduler.applyRecovery(SyncRecovery.RETRY)
+                    mutableState.update { it.copy(
+                        semesters = options,
+                        loading = false,
+                        rolloverDetected = false,
+                        syncMessage = "Showing cached data",
+                        error = MISSING_SEMESTER_NOTICE,
+                    ) }
+                    return@onSuccess
+                }
                 val rollover = decision.rolloverDetected
                 val selected = options.firstOrNull { it.id == decision.selectedId }
                 if (selected == null) {
@@ -612,9 +633,13 @@ class VioraAppViewModel(
                 observeResults(selected.id)
                 observeExtras(selected.id)
                 scheduler.schedule()
-                refreshSemester(selected)
+                refreshSemester(selected, decision.timetablePrefetched)
             }
-            .onFailure { useCachedSemesterAfterDiscoveryFailure(); scheduleSessionRecovery() }
+            .onFailure { failure ->
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                val recovery = syncRecovery(SessionResolution.Ready, listOf(Result.failure(failure)))
+                if (recovery == SyncRecovery.NONE) useCachedSemesterAfterDiscoveryFailure() else recoverSync(recovery)
+            }
     }
 
     private fun useCachedSemesterAfterDiscoveryFailure() {
@@ -651,25 +676,31 @@ class VioraAppViewModel(
         }
     }
 
-    private suspend fun refreshSemester(semester: SemesterOption) {
+    private suspend fun refreshSemester(semester: SemesterOption, timetablePrefetched: Boolean = false) {
         val profile = graph.syncDiagnostics.start("foreground")
         var diagnosticOutcome = "failure"
         try {
-            val refresh = graph.sessions.refreshResources { academicResources(semester) }
+            var skipTimetable = timetablePrefetched
+            val refresh = graph.sessions.refreshResources {
+                academicResources(semester, skipTimetable).also { skipTimetable = false }
+            }
+            val action = syncRecovery(refresh.resolution, refresh.resources)
             when (refresh.resolution) {
                 SessionResolution.Ready -> {
-                    sessionRestored()
+                    scheduler.applyRecovery(action)
                     graph.notifications.publishUpcoming(semester.id)
                     graph.reminders.schedule(semester.id)
                     val failed = refresh.resources.count(Result<*>::isFailure)
                     diagnosticOutcome = if (failed == 0) "success" else "partial ($failed)"
-                    mutableState.update { it.copy(loading = false,
-                        syncMessage = if (failed == 0) "Academics updated" else "Updated with $failed partial failure(s)", error = null) }
+                    if (scheduler.pendingNotice() == null) {
+                        mutableState.update { it.copy(loading = false, reauthRequired = false,
+                            syncMessage = if (failed == 0) "Academics updated" else "Updated with $failed partial failure(s)", error = null) }
+                    }
                 }
-                SessionResolution.SignInRequired -> { diagnosticOutcome = "credentials required"; requireSignIn("Saved VTOP credentials need attention. Your cached data is still available.") }
-                SessionResolution.VerificationRequired -> { diagnosticOutcome = "verification required"; requireSignIn("VTOP requires interactive verification. Your cached data is still available.") }
-                SessionResolution.RecoveryPending -> { diagnosticOutcome = "session retry"; scheduleSessionRecovery() }
-                SessionResolution.Unavailable -> { diagnosticOutcome = "connection retry"; useCachedDataAfterConnectionFailure(); scheduleSessionRecovery() }
+                else -> {
+                    diagnosticOutcome = refresh.resolution.toString()
+                    recoverSync(action)
+                }
             }
         } finally {
             graph.syncDiagnostics.finish(profile, diagnosticOutcome)
@@ -678,34 +709,23 @@ class VioraAppViewModel(
         }
     }
 
-    private suspend fun academicResources(semester: SemesterOption): List<Result<Unit>> = listOf(
+    private suspend fun academicResources(semester: SemesterOption, skipTimetable: Boolean): List<Result<Unit>> = listOf(
         graph.exams.refresh(semester.id),
-        graph.timetable.refresh(semester.id, semester.name),
+        if (skipTimetable) Result.success(Unit) else graph.timetable.refresh(semester.id, semester.name),
         graph.attendance.refresh(semester.id),
         graph.assignments.refresh(semester.id),
         graph.results.refresh(semester.id),
         graph.extras.refresh(semester.id, graph.database.academicDao().courses(semester.id).map { it.code to it.faculty }),
     )
 
-    private fun sessionRestored() {
-        sessionRecoveryJob?.cancel()
-        sessionRecoveryJob = null
-        recoveryAttempts = 0
-        mutableState.update { it.copy(reauthRequired = false) }
-    }
-
-    private fun scheduleSessionRecovery() {
+    private fun recoverSync(action: SyncRecovery) {
         if (!state.value.configured || signingOut) return
+        scheduler.applyRecovery(action)
+        // The settings listener surfaces manual actions, including those found by background sync.
+        if (scheduler.pendingNotice() != null) return
         mutableState.update { it.copy(loading = false, reauthRequired = false,
-            syncMessage = "Reconnecting to VTOP automatically", error = "Your cached data remains available while Viora retries.") }
-        if (sessionRecoveryJob?.isActive == true) return
-        val waitMillis = (15_000L shl recoveryAttempts.coerceAtMost(5)).coerceAtMost(300_000L)
-        recoveryAttempts++
-        sessionRecoveryJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(waitMillis)
-            sessionRecoveryJob = null
-            if (state.value.configured && !signingOut) restoreSessionAndLoad()
-        }
+            syncMessage = "Showing cached data",
+            error = RETRY_NOTICE) }
     }
 
     private fun observeTimetable(semesterId: String) {
@@ -855,6 +875,10 @@ class VioraAppViewModel(
     }
 
     companion object {
+        private const val MISSING_SEMESTER_NOTICE =
+            "VTOP isn't listing your saved semester. Showing your cached timetable while Viora checks again."
+        private const val RETRY_NOTICE =
+            "VTOP is unavailable. Viora will retry once in about $RECOVERY_DELAY_MINUTES minutes when connected."
         const val CLASS_CHECK_IN_PREFIX = "class_check_in:"
         const val ATTENDANCE_TARGET = 75
     }
