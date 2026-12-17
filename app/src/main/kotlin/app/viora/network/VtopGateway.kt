@@ -15,6 +15,10 @@ sealed interface SessionState {
     data class CaptchaRequired(val imageDataUri: String) : SessionState
 }
 
+// The authenticated timetable page returned no usable grid. An unpublished
+// candidate must not be mistaken for a transport or authentication failure.
+class TimetableUnavailableException(reason: String) : IOException(reason)
+
 data class TimetableSnapshot(
     val courses: List<Course>,
     val slots: List<ClassSlot>,

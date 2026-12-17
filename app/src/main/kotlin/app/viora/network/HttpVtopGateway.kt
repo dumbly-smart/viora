@@ -135,7 +135,7 @@ class HttpVtopGateway(
         when (val result = timetableParser.parse(html)) {
             is ParseResult.Success -> result.value
             ParseResult.AuthenticationRequired -> throw AuthenticationException()
-            is ParseResult.InvalidDocument -> throw IOException(result.reason)
+            is ParseResult.InvalidDocument -> throw TimetableUnavailableException(result.reason)
         }
     }
 
