@@ -7,6 +7,7 @@ import app.viora.domain.SemesterSelection
 import app.viora.domain.confirmedInstructionStart
 import app.viora.domain.finalExamDates
 import app.viora.domain.kind
+import app.viora.domain.lastDatedProgramFatDay
 import app.viora.domain.programFatCompletionMillis
 import app.viora.domain.semesterInstructionStart
 import app.viora.network.AuthenticationException
@@ -25,14 +26,18 @@ private val regularTerm = Regex("""(fall|monsoon|winter)(?:semester|sem)?(\d{4})
 // regular terms only; leave unfamiliar programs in their original positions.
 private fun rolloverOrder(options: List<SemesterOption>): List<SemesterOption> {
     val terms = options.mapIndexedNotNull { index, option ->
-        val name = option.name.lowercase().filter(Char::isLetterOrDigit)
-        val (term, year) = regularTerm.matchEntire(name)?.destructured ?: return@mapIndexedNotNull null
-        index to (year.toInt() * 2 + if (term == "winter") 1 else 0)
+        regularTermOrder(option.name)?.let { index to it }
     }
     val ordered = options.toMutableList()
     val newest = terms.sortedByDescending { it.second }
     terms.forEachIndexed { position, (index, _) -> ordered[index] = options[newest[position].first] }
     return ordered
+}
+
+private fun regularTermOrder(name: String?): Int? {
+    val normalized = name.orEmpty().lowercase().filter(Char::isLetterOrDigit)
+    val (term, year) = regularTerm.matchEntire(normalized)?.destructured ?: return null
+    return year.toInt() * 2 + if (term == "winter") 1 else 0
 }
 
 /** VTOP can list next-term registration before the current term's FAT ends. */
@@ -47,6 +52,7 @@ class CurrentSemesterResolver(
         explicitlySelectedId: String? = null,
         cachedCalendar: List<ExamCalendarDate> = emptyList(),
         cachedExams: List<ExamWindow> = emptyList(),
+        savedSemesterName: String? = null,
         persistTimetable: (suspend (SemesterOption, TimetableSnapshot) -> Unit)? = null,
     ): SemesterSelection {
         val ordered = rolloverOrder(options)
@@ -56,19 +62,34 @@ class CurrentSemesterResolver(
         val now = clock()
         val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
         val savedIndex = ids.indexOf(savedId)
-        if (savedIndex == 0 || options.isEmpty()) return SemesterSelection(ids.firstOrNull(), false)
+        if (savedId != null) {
+            val missing = savedIndex < 0
+            val retained = SemesterSelection(savedId, false, savedSemesterUnavailable = missing)
+            if (savedIndex == 0 || (missing && explicitlySelectedId == savedId)) return retained
 
-        if (savedIndex > 0 && savedId != null) {
-            val calendar = calendar(savedId) ?: cachedCalendar
-            val exams = exams(savedId, zone) ?: cachedExams
+            val candidates = if (missing) {
+                // A dropdown change can hide the old term while it is still
+                // current. Only known later terms can replace an absent ID.
+                val old = regularTermOrder(savedSemesterName) ?: return retained
+                ordered.filter { regularTermOrder(it.name)?.let { order -> order > old } == true }
+            } else ordered.take(savedIndex)
+            if (candidates.isEmpty()) return retained
+
+            val calendar = if (missing) cachedCalendar else calendar(savedId) ?: cachedCalendar
+            val exams = if (missing) cachedExams else exams(savedId, zone) ?: cachedExams
             val lastFatDay = finalExamDates(exams, calendar, zone)?.second
-            if (lastFatDay != null && today <= lastFatDay) return SemesterSelection(savedId, false)
-            val programEnded = programFatCompletionMillis(exams, calendar, zone)?.let { now >= it } == true
+            if (lastFatDay != null && today <= lastFatDay) return retained
+            val programEnded = programFatCompletionMillis(exams, calendar, zone)?.let { now >= it } == true ||
+                lastDatedProgramFatDay(calendar)?.let { today > it } == true
+            if (missing && !programEnded) return retained
 
-            for (option in ordered.take(savedIndex)) {
+            for (option in candidates) {
                 val candidate = calendar(option.id).orEmpty()
-                val candidateEnd = programFatCompletionMillis(emptyList(), candidate, zone)
-                if (candidateEnd != null && now >= candidateEnd) continue
+                val candidateFatDay = finalExamDates(emptyList(), candidate, zone)?.second
+                if (candidateFatDay != null && today > candidateFatDay &&
+                    (programFatCompletionMillis(emptyList(), candidate, zone) != null ||
+                        lastDatedProgramFatDay(candidate) != null)
+                ) continue
 
                 // With no official finish, require affirmative evidence of
                 // the next term's start. A dropdown entry alone isn't enough.
@@ -85,7 +106,7 @@ class CurrentSemesterResolver(
                 persistTimetable?.invoke(option, grid)
                 return SemesterSelection(option.id, true, timetablePrefetched = persistTimetable != null)
             }
-            return SemesterSelection(savedId, false)
+            return retained
         }
 
         // On first setup use the latest term that has started, while
@@ -109,7 +130,7 @@ class CurrentSemesterResolver(
             if (active != null) break
             if (begins != null && (final == null || today < final.first)) active = option.id
         }
-        val selected = active ?: fallback ?: ids.first()
+        val selected = active ?: fallback ?: ids.firstOrNull()
         return SemesterSelection(selected, active != null && cachedIds.isNotEmpty() && selected !in cachedIds)
     }
 
@@ -143,14 +164,17 @@ internal suspend fun resolveCurrentSemester(
     val dao = graph.database.academicDao()
     val saved = graph.settings.getString(app.viora.VioraGraph.KEY_SEMESTER_ID, null)
     val manual = graph.settings.getString(app.viora.VioraGraph.KEY_MANUAL_SEMESTER_ID, null)
+    val cached = dao.semesterSnapshot()
     return CurrentSemesterResolver(graph.gateway).resolve(
-        options, dao.semesterSnapshot().map { it.id }.toSet(), saved, manual,
+        options, cached.map { it.id }.toSet(), saved, manual,
         cachedCalendar = saved?.let { dao.calendarSnapshot(it) }.orEmpty().map {
             ExamCalendarDate(LocalDate.ofEpochDay(it.dateEpochDay), it.title, it.dayType)
         },
         cachedExams = saved?.let { dao.examSnapshot(it) }.orEmpty().map {
             ExamWindow(it.startsEpochMillis, it.endsEpochMillis, it.examType)
         },
+        savedSemesterName = graph.settings.getString(app.viora.VioraGraph.KEY_SEMESTER_NAME, null)
+            ?: cached.firstOrNull { it.id == saved }?.name,
         persistTimetable = { term, snapshot ->
             graph.timetable.refresh(term.id, term.name, snapshot).getOrThrow()
         },

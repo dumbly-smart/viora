@@ -84,12 +84,14 @@ the dated timetable rules. Instructional day orders can override the weekday.
 Non-instructional dates and exam days do not show recurring classes. The
 weekly timetable fills dates with no VTOP exception. CAT windows can resume
 class scheduling after the break. FAT ends the term's recurring classes.
-Automatic semester selection switches on sync after the selected program's
-official FAT ends, even when its next term starts later. Personal exam completion
-does not trigger rollover. If VTOP gives an end date without an end time, the
-cutoff is midnight in Asia/Kolkata. If VTOP does not identify the program's
-FAT end, the current term stays selected. A manually selected term remains
-available for browsing, and Settings can return to automatic selection.
+Automatic selection keeps the current semester through its last known FAT day
+in Asia/Kolkata. After the program's FAT ends, a newer semester can take over
+once VTOP returns that student's nonempty timetable, even before instruction
+begins. With no reliable program finish date, a still-listed term needs
+separate evidence of the next term's start. A saved term missing from the
+dropdown remains viewable from cache until its cached program FAT dates show
+completion and a newer timetable is verified. Manually selected terms are
+not switched out automatically; Settings can return to automatic selection.
 The calendar program picker lists the current semester's VTOP calendar groups.
 Foreground sync and background rollover use the saved group. If VTOP does not
 offer that selection for a semester, Viora retains the last synced calendar

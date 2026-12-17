@@ -63,6 +63,21 @@ fun finalExamDates(exams: List<ExamWindow>, calendar: List<ExamCalendarDate>, zo
     return dates.min() to dates.max()
 }
 
+private val finalExamOpening = Regex("""\b(?:start\w*|begin\w*|commenc\w*|opening)\b""", RegexOption.IGNORE_CASE)
+
+/**
+ * A series of dated program FAT entries provides a finish date even when
+ * VTOP omits an explicit closing annotation. One commencement/ambiguous
+ * entry on its own is not a full program schedule.
+ */
+internal fun lastDatedProgramFatDay(calendar: List<ExamCalendarDate>): LocalDate? {
+    val days = calendar.filter { it.kind() == AcademicDayKind.EXAM && it.description().examSeries() == "fat" }
+        .groupBy { it.date }
+    if (days.size < 2) return null
+    val last = days.keys.max()
+    return last.takeIf { days.getValue(last).any { !finalExamOpening.containsMatchIn(it.description()) } }
+}
+
 private val finalExamClosing = Regex(
     """\b(?:conclud\w*|complet\w*|ends?|end\s+of|last\s+(?:exam(?:ination)?|slot|day))\b""",
     RegexOption.IGNORE_CASE,

@@ -4,6 +4,7 @@ data class SemesterSelection(
     val selectedId: String?,
     val rolloverDetected: Boolean,
     val timetablePrefetched: Boolean = false,
+    val savedSemesterUnavailable: Boolean = false,
 )
 
 object SemesterRollover {

@@ -1,5 +1,6 @@
 package app.viora.data
 
+import app.viora.domain.ExamCalendarDate
 import app.viora.model.ClassSlot
 import app.viora.model.ClassType
 import app.viora.model.Course
@@ -182,6 +183,63 @@ class CurrentSemesterResolverTest {
         val upcoming = AcademicCalendarRecord("fat", today.plusDays(1), "Final examination", "Exam day")
         val resolver = resolverOn(today, mapOf(fall.id to listOf(upcoming))) { error("FAT still active") }
         assertEquals(fall.id, resolver.resolve(listOf(fall, winter), setOf(fall.id), fall.id).selectedId)
+    }
+
+    @Test fun `an absent saved semester cannot fall through to onboarding while FAT is still running`() = runTest {
+        val today = LocalDate.of(2026, 12, 17)
+        val cachedCalendar = listOf(ExamCalendarDate(today, "FAT examinations conclude", "Exam day"))
+        val resolver = resolverOn(today) { error("Do not read a new grid during FAT") }
+        assertEquals(fall.id, resolver.resolve(listOf(winter), setOf(fall.id), fall.id,
+            cachedCalendar = cachedCalendar, savedSemesterName = fall.name).selectedId)
+    }
+
+    @Test fun `an absent saved term is not replaced by an unpublished next grid`() = runTest {
+        val today = LocalDate.of(2026, 12, 17)
+        val cachedCalendar = listOf(ExamCalendarDate(today.minusDays(1), "FAT examinations conclude", "Exam day"))
+        val reads = mutableListOf<String>()
+        val resolver = resolverOn(today) { reads += it; TimetableSnapshot(emptyList(), emptyList()) }
+        val result = resolver.resolve(listOf(winter), setOf(fall.id), fall.id,
+            cachedCalendar = cachedCalendar, savedSemesterName = fall.name) { _, _ -> error("Do not save an empty timetable") }
+        assertEquals(fall.id, result.selectedId)
+        assertTrue(result.savedSemesterUnavailable)
+        assertEquals(listOf(winter.id), reads)
+    }
+
+    @Test fun `a missing old ID switches only to a newer validated grid after cached FAT ends`() = runTest {
+        val today = LocalDate.of(2026, 12, 17)
+        val calendar = listOf(ExamCalendarDate(today.minusDays(1), "FAT examinations conclude", "Exam day"))
+        val reads = mutableListOf<String>()
+        val resolver = resolverOn(today) { reads += it; published }
+        val previous = winter.copy(id = "earlier", name = "Winter Semester 2025-26")
+        val retained = resolver.resolve(listOf(previous, winter), setOf(fall.id), fall.id, savedSemesterName = fall.name)
+        assertEquals(fall.id, retained.selectedId)
+        assertTrue(retained.savedSemesterUnavailable)
+        val explicit = resolver.resolve(listOf(previous, winter), setOf(fall.id), fall.id, explicitlySelectedId = fall.id,
+            cachedCalendar = calendar, savedSemesterName = fall.name)
+        assertEquals(fall.id, explicit.selectedId)
+        assertTrue(explicit.savedSemesterUnavailable)
+        assertTrue(reads.isEmpty())
+        val synced = resolver.resolve(listOf(previous, winter), setOf(fall.id), fall.id,
+            cachedCalendar = calendar, savedSemesterName = fall.name) { term, _ ->
+            assertEquals(winter.id, term.id)
+        }
+        assertEquals(winter.id, synced.selectedId)
+        assertFalse(synced.savedSemesterUnavailable)
+        assertTrue(synced.timetablePrefetched)
+        assertEquals(listOf(winter.id), reads)
+    }
+
+    @Test fun `dated program FAT rows without closing words allow the next published term`() = runTest {
+        val today = LocalDate.of(2026, 11, 29)
+        val calendars = mapOf(fall.id to listOf(
+            AcademicCalendarRecord("first", today.minusDays(10), "FAT examinations commence", "Exam day"),
+            AcademicCalendarRecord("last", today.minusDays(1), "Final examination", "Exam day"),
+        ))
+        val resolver = resolverOn(today, calendars)
+        assertEquals(winter.id, resolver.resolve(listOf(fall, winter), setOf(fall.id), fall.id).selectedId)
+        val startsOnly = calendars.getValue(fall.id).map { it.copy(title = "FAT examinations commence") }
+        val ambiguous = resolverOn(today, mapOf(fall.id to startsOnly)) { error("Missing FAT finish evidence") }
+        assertEquals(fall.id, ambiguous.resolve(listOf(fall, winter), setOf(fall.id), fall.id).selectedId)
     }
 
     @Test fun `selects a term starting tomorrow when the saved calendar has no FAT closing marker`() = runTest {
