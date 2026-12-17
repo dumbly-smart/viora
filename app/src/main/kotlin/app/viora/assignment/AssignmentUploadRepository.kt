@@ -6,7 +6,7 @@ import android.provider.OpenableColumns
 import app.viora.data.DigitalAssignmentRepository
 import app.viora.network.VtopGateway
 import app.viora.network.accepts
-import app.viora.network.requireAssignmentUploadLocator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -18,16 +18,26 @@ class AssignmentUploadRepository(
 ) {
     suspend fun upload(semesterId: String, assignmentId: String, uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val locator = requireAssignmentUploadLocator(gateway.digitalAssignments(semesterId), assignmentId)
+            val before = gateway.digitalAssignments(semesterId).singleOrNull { it.id == assignmentId }
+                ?: throw UploadFormUnavailable()
+            val locator = before.uploadLocator ?: throw UploadFormUnavailable()
             val mimeType = contentResolver.getType(uri)?.trim().orEmpty().ifBlank { "application/octet-stream" }
             val fileName = displayName(uri)
             require(locator.accepts(mimeType, fileName)) { "VTOP does not accept this file type for the assessment" }
             val upload = contentResolver.openInputStream(uri)?.use { input ->
                 AssignmentUploadFile.read(input, fileName, mimeType, locator.maxBytes)
             } ?: throw IOException("The selected assessment file could not be opened")
-            gateway.uploadDigitalAssignment(semesterId, assignmentId, upload.fileName, upload.mimeType, upload.bytes)
-            assignments.refresh(semesterId).getOrThrow()
-        }
+            require(upload.bytes.isNotEmpty()) { "An empty file cannot be submitted" }
+            try {
+                gateway.uploadDigitalAssignment(semesterId, assignmentId, upload.fileName, upload.mimeType, upload.bytes)
+                assignments.refresh(semesterId, uploaded = before).getOrThrow()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A dropped reply does not tell us whether VTOP accepted the write.
+                throw UploadNotConfirmed()
+            }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     private fun displayName(uri: Uri): String {

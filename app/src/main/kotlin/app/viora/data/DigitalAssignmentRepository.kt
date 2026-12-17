@@ -1,5 +1,8 @@
 package app.viora.data
 
+import app.viora.assignment.UploadNotConfirmed
+import app.viora.assignment.uploadConfirmed
+import app.viora.network.DigitalAssignmentRecord
 import app.viora.database.AcademicDao
 import app.viora.database.DigitalAssignmentEntity
 import app.viora.database.SyncResourceEntity
@@ -15,13 +18,16 @@ class DigitalAssignmentRepository(
 ) {
     fun observe(semesterId: String): Flow<List<DigitalAssignmentEntity>> = dao.observeAssignments(semesterId)
 
-    suspend fun refresh(semesterId: String): Result<Unit> = refreshResource(
+    suspend fun refresh(semesterId: String, uploaded: DigitalAssignmentRecord? = null): Result<Unit> = refreshResource(
         dao = dao,
         resource = RESOURCE,
         clock = clock,
     ) { attempt ->
         val previous = dao.assignmentSnapshot(semesterId).associateBy { it.id }
-        val records = gateway.digitalAssignments(semesterId).map {
+        val remote = gateway.digitalAssignments(semesterId)
+        // A missing or unchanged target must not be shown as a successful submission.
+        if (uploaded != null && !uploadConfirmed(uploaded, remote)) throw UploadNotConfirmed()
+        val records = remote.map {
             DigitalAssignmentEntity(
                 semesterId = semesterId,
                 id = it.id,
