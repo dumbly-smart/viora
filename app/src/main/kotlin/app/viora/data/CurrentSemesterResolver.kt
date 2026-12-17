@@ -67,15 +67,23 @@ class CurrentSemesterResolver(
             val retained = SemesterSelection(savedId, false, savedSemesterUnavailable = missing)
             if (savedIndex == 0 || (missing && explicitlySelectedId == savedId)) return retained
 
-            val candidates = if (missing) {
-                // A dropdown change can hide the old term while it is still
-                // current. Only known later terms can replace an absent ID.
-                val old = regularTermOrder(savedSemesterName) ?: return retained
-                ordered.filter { regularTermOrder(it.name)?.let { order -> order > old } == true }
-            } else ordered.take(savedIndex)
+            val savedOrder = regularTermOrder(ordered.getOrNull(savedIndex)?.name ?: savedSemesterName)
+            val candidates = when {
+                // An old summer or special program can appear first. Never infer
+                // that it follows a regular semester just from its position.
+                savedOrder != null -> ordered.filter { (regularTermOrder(it.name) ?: Int.MIN_VALUE) > savedOrder }
+                missing -> return retained
+                else -> ordered.take(savedIndex)
+            }
             if (candidates.isEmpty()) return retained
 
             val calendar = if (missing) cachedCalendar else calendar(savedId) ?: cachedCalendar
+            // VTOP can return just administrative entries for the old term.
+            // A fresh end date supersedes the cache; absent evidence does not.
+            if (finalExamDates(emptyList(), cachedCalendar, zone)?.second?.let { today <= it } == true &&
+                programFatCompletionMillis(emptyList(), calendar, zone) == null &&
+                lastDatedProgramFatDay(calendar) == null
+            ) return retained
             val exams = if (missing) cachedExams else exams(savedId, zone) ?: cachedExams
             val lastFatDay = finalExamDates(exams, calendar, zone)?.second
             if (lastFatDay != null && today <= lastFatDay) return retained

@@ -372,4 +372,30 @@ class CurrentSemesterResolverTest {
 
         assertEquals("current", result.selectedId)
     }
+
+    @Test fun `a partial calendar cannot erase a cached upcoming FAT but a revised official finish can`() = runTest {
+        val today = LocalDate.of(2026, 12, 2)
+        val cached = listOf(ExamCalendarDate(today.plusDays(1), "FAT examinations conclude", "Exam day"))
+        val admin = AcademicCalendarRecord("admin", today.minusDays(2), "Registration", "Non-Instructional day")
+        val corrected = AcademicCalendarRecord("end", today.minusDays(1), "FAT examinations conclude", "Exam day")
+        suspend fun select(rows: List<AcademicCalendarRecord>) =
+            resolverOn(today, mapOf(fall.id to rows)).resolve(
+                listOf(fall, winter), setOf(fall.id), fall.id, cachedCalendar = cached,
+            ).selectedId
+        assertEquals(fall.id, select(listOf(admin)))
+        assertEquals(winter.id, select(listOf(admin, corrected)))
+    }
+
+    @Test fun `a historical summer entry first cannot displace a regular Fall to Winter transition`() = runTest {
+        val today = LocalDate.of(2026, 12, 2)
+        val summer = SemesterOption("summer", "Summer Semester 2025-26")
+        val cached = listOf(ExamCalendarDate(today.minusDays(1), "FAT examinations conclude", "Exam day"))
+        val reads = mutableListOf<String>()
+        val resolver = resolverOn(today) { reads += it; published }
+        suspend fun select(options: List<SemesterOption>) =
+            resolver.resolve(options, setOf(fall.id), fall.id, cachedCalendar = cached).selectedId
+        assertEquals(fall.id, select(listOf(summer, fall)))
+        assertEquals(winter.id, select(listOf(summer, fall, winter)))
+        assertEquals(listOf(winter.id), reads)
+    }
 }
