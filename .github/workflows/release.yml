@@ -11,12 +11,17 @@ on:
       version_code:
         description: Monotonically increasing Android version code
         required: true
+      publish_tested_0_1_16:
+        description: Publish the exact phone-tested Viora 0.1.16 APKs (one-time)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   signed-apk:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish_tested_0_1_16
     runs-on: ubuntu-latest
     env:
       VIORA_KEYSTORE_PASSWORD: ${{ secrets.VIORA_KEYSTORE_PASSWORD }}
@@ -90,3 +95,28 @@ jobs:
         run: |
           assets=(app/build/outputs/apk/release/Viora-"${VIORA_VERSION_NAME}"*.apk app/build/outputs/apk/release/Viora-"${VIORA_VERSION_NAME}"*.apk.sha256)
           gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "Viora ${VIORA_VERSION_NAME}" --generate-notes --verify-tag
+
+  promote-verified-phone-build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/viora-winter' && github.actor == 'dumbly-smart' && inputs.publish_tested_0_1_16 && inputs.version_name == '0.1.16' && inputs.version_code == '1021'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Publish the exact phone-tested APKs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: 185b2d5af51c34b308a5f8bc67ff9ad5acce6657
+        run: |
+          git fetch --no-tags --depth=1 origin "$TESTED_SHA"
+          git diff --exit-code "$TESTED_SHA" "$GITHUB_SHA" -- . ':(exclude).github/workflows/release.yml'
+          test "$(gh run view 50064481146 --json headSha,conclusion --jq '.headSha + ":" + .conclusion')" = "$TESTED_SHA:success"
+          gh run download 50064481146 --name Viora-0.1.16-signed --dir tested-release
+          cd tested-release
+          printf '%s  %s\n' \
+            b89f106b6ecd915f7dbb809e0ba00d6622187a76534775a1dd0e11ab15c6d5c7 Viora-0.1.16.apk \
+            3c59df68ddf9025e2e47b3695d4919006b0cf9ae60a44f612d176db3db83d172 Viora-0.1.16-migration.apk | sha256sum -c -
+          sha256sum -c Viora-0.1.16.apk.sha256 Viora-0.1.16-migration.apk.sha256
+          gh release create v0.1.16 Viora-0.1.16.apk Viora-0.1.16.apk.sha256 Viora-0.1.16-migration.apk Viora-0.1.16-migration.apk.sha256 --title "Viora 0.1.16" --target "$TESTED_SHA" --latest --notes 'Fixes semester rollover, cached timetable access during VTOP interruptions, and course-material downloads and opening. Assessment uploads require confirmation and will not silently replace changed submissions.'
