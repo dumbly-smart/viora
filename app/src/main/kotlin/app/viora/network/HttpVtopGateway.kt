@@ -303,27 +303,18 @@ class HttpVtopGateway(
     }
 
     override suspend fun downloadCourseMaterial(downloadPath: String): ByteArray = withContext(Dispatchers.IO) {
-        if (downloadPath.startsWith("fileId:")) {
-            val fileId = downloadPath.removePrefix("fileId:").takeIf(String::isNotBlank)
+        val locator = materialLocator(downloadPath)
+        val request = if (locator.startsWith("fileId:")) {
+            val fileId = locator.removePrefix("fileId:").takeIf(String::isNotBlank)
                 ?: throw IOException("VTOP provided an invalid material ID")
             val token = currentToken()
             val id = authorizedId ?: throw IOException("VTOP did not provide an authorized student ID")
             val body = FormBody.Builder().add("_csrf", token).add("authorizedID", id).add("fileId", fileId).build()
-            return@withContext client.newCall(Request.Builder().url(COURSE_MATERIAL_DOWNLOAD).post(body).build()).execute().use { response ->
-                if (!response.isSuccessful) throw VtopHttpException(response.code)
-                response.body.bytes().also {
-                    require(it.size <= MAX_MATERIAL_BYTES) { "Course material is too large" }
-                    if (it.looksLikeHtml()) throw IOException("VTOP returned a page instead of the requested material")
-                }
-            }
+            Request.Builder().url(COURSE_MATERIAL_DOWNLOAD).post(body).build()
+        } else {
+            Request.Builder().url(materialLink(locator)).get().build()
         }
-        val candidate = Regex("['\"]([^'\"]*(?:download|Material)[^'\"]*)['\"]", RegexOption.IGNORE_CASE).find(downloadPath)?.groupValues?.get(1) ?: downloadPath
-        val url = BASE.toHttpUrl().resolve(candidate) ?: throw IOException("VTOP provided an invalid material link")
-        if (url.host != "vtop.vit.ac.in") throw IOException("Blocked a non-VTOP material link")
-        client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
-            if (!response.isSuccessful) throw VtopHttpException(response.code)
-            response.body.bytes().also { require(it.size <= MAX_MATERIAL_BYTES) { "Course material is too large" } }
-        }
+        client.fetchMaterial(request)
     }
 
     override suspend fun clearLocalSession() {
@@ -573,7 +564,6 @@ class HttpVtopGateway(
         private const val SITE_ROOT = "https://vtop.vit.ac.in/"
         private const val VTOP_ROOT = "https://vtop.vit.ac.in/vtop/"
         private const val BASE = "https://vtop.vit.ac.in/vtop"
-        private const val MAX_MATERIAL_BYTES = 50 * 1024 * 1024
         private const val MAX_CAPTCHA_ATTEMPTS = 4
         private const val MAX_PRELOGIN_ATTEMPTS = 3
         private const val CAPTCHA_LENGTH = 6
@@ -606,11 +596,6 @@ class HttpVtopGateway(
     private data class LoginChallenge(val csrf: String, val imageDataUri: String)
     private data class HttpDocument(val html: String, val url: okhttp3.HttpUrl)
     private enum class LoginAttempt { ACTIVE, INVALID_CREDENTIALS, VERIFICATION_REQUIRED, RETRY_CAPTCHA }
-}
-
-private fun ByteArray.looksLikeHtml(): Boolean {
-    val prefix = take(128).toByteArray().toString(Charsets.UTF_8).trimStart().lowercase()
-    return prefix.startsWith("<!doctype html") || prefix.startsWith("<html")
 }
 
 class AuthenticationException(val verificationRequired: Boolean = false) : IOException("VTOP authentication is required")

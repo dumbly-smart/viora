@@ -1,0 +1,104 @@
+package app.viora.network
+
+import app.viora.parser.CourseMaterialParser
+import app.viora.parser.ParseResult
+import java.io.IOException
+import kotlinx.coroutines.test.runTest
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CourseMaterialDownloadTest {
+    private val pdf = "%PDF-1.7\nsynthetic\n%%EOF".toByteArray()
+    private val page = "\uFEFF<!-- VTOP -->\n<html><form><input type=password></form></html>".padEnd(24 * 1024).toByteArray()
+
+    private fun gateway(
+        data: ByteArray = pdf,
+        type: String = "application/octet-stream",
+        disposition: String? = null,
+        onDownload: (Request) -> Unit = {},
+    ): HttpVtopGateway {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val response = Response.Builder().request(request).code(200).protocol(Protocol.HTTP_1_1).message("OK")
+            if (request.url.encodedPath == "/vtop/init/page") {
+                val session = """<input name="_csrf" value="token"><input name="authorizedID" value="student">"""
+                response.body(session.toResponseBody("text/html".toMediaType()))
+            } else {
+                onDownload(request)
+                if (disposition != null) response.header("Content-Disposition", disposition)
+                response.body(data.toResponseBody(type.toMediaType()))
+            }
+            response.build()
+        }.build()
+        return HttpVtopGateway(client, IsolatedCookieJar(InMemoryCookieStore()), CaptchaSolver { error("No login expected") })
+    }
+
+    @Test fun scopedRelativeLinkAndQuotedUrlUseVtopContext() = runTest {
+        for (action in listOf("downloadFile?code=42", "vtopDownload('/vtop/downloadFile?code=42')")) {
+            val result = gateway { request ->
+                assertEquals("https://vtop.vit.ac.in/vtop/downloadFile?code=42", request.url.toString())
+                assertEquals("GET", request.method)
+            }.downloadCourseMaterial(action)
+            assertArrayEquals(pdf, result)
+        }
+    }
+
+    @Test fun buttonActionPostsTheSelectedFileIdInsteadOfGettingJavascript() = runTest {
+        val html = """<table><tr><td>Notes</td><td><a href="#" onclick="downloadcoursematerial('42')">Download</a></td></tr></table>"""
+        val material = (CourseMaterialParser().parse(html, "ABC") as ParseResult.Success).value.single()
+        val result = gateway { request ->
+            assertEquals("POST", request.method)
+            assertEquals("/vtop/downloadCourseMaterialFacultyPdf", request.url.encodedPath)
+            val form = request.body as FormBody
+            val fields = (0 until form.size).associate { form.name(it) to form.value(it) }
+            assertEquals("42", fields["fileId"])
+            assertEquals("token", fields["_csrf"])
+            assertEquals("student", fields["authorizedID"])
+        }.downloadCourseMaterial(material.downloadPath)
+        assertArrayEquals(pdf, result)
+    }
+
+    @Test fun legacyRowsWithoutDownloadActionsAreNotMaterials() {
+        val html = checkNotNull(javaClass.getResource("/fixtures/materials_actions.html")).readText()
+        val materials = (CourseMaterialParser().parse(html, "ABC") as ParseResult.Success).value
+        assertEquals(listOf("downloadcoursematerial('42')", "downloadFile?fileId=43", "fileId:44"), materials.map { it.downloadPath })
+        assertEquals(ParseResult.AuthenticationRequired, CourseMaterialParser().parse("<input type=password>", "ABC"))
+    }
+
+    @Test fun postRejectsDisguisedLoginPage() = runTest {
+        val error = runCatching { gateway(page).downloadCourseMaterial("fileId:42") }.exceptionOrNull()
+        assertTrue(error is IOException)
+    }
+
+    @Test fun legacyGetRejectsHtmlJsonAndEmptyBodies() = runTest {
+        for ((bytes, type) in listOf(
+            page to "application/octet-stream", "<div>Access expired</div>".toByteArray() to "text/html",
+            """{"error":"not available"}""".toByteArray() to "application/json",
+            byteArrayOf() to "application/octet-stream",
+        )) {
+            val error = runCatching { gateway(bytes, type).downloadCourseMaterial("/vtop/downloadFile") }.exceptionOrNull()
+            assertTrue("Expected invalid $type response to fail", error is IOException)
+        }
+    }
+
+    @Test fun blockedAndEmptyLocatorsNeverMakeRequests() = runTest {
+        for (action in listOf("", "#", "javascript:void(0)", "https://invalid.example/download", "http://vtop.vit.ac.in/vtop/download")) {
+            val error = runCatching { gateway { error("Unexpected request") }.downloadCourseMaterial(action) }.exceptionOrNull()
+            assertTrue("Expected rejection for $action", error is IOException)
+        }
+    }
+
+    @Test fun legitimateBinaryOfAnySizeKeepsItsOriginalBytes() = runTest {
+        val binary = ByteArray(24 * 1024) { it.toByte() }
+        assertArrayEquals(binary, gateway(binary).downloadCourseMaterial("fileId:42"))
+    }
+}

@@ -77,7 +77,7 @@ class CourseMaterialParser {
             val topic = materialSpans.firstOrNull { it.attr("style").contains("#2E86C1", true) }
                 ?.text()?.trim().orEmpty().ifBlank { materialSpans.firstOrNull()?.text()?.trim().orEmpty() }
             val module = materialSpans.firstOrNull { it.attr("style").contains("#28B463", true) }?.text()?.trim().orEmpty()
-            val fileId = cells[4].selectFirst("button[name=downloadmat][data-fileid]")?.attr("data-fileid").orEmpty()
+            val fileId = cells[4].selectFirst("[data-fileid]")?.attr("data-fileid").orEmpty()
             if (fileId.isBlank()) return@mapIndexedNotNull null
             val title = listOf(module.takeIf(String::isNotBlank)?.let { "Module $it" }, topic).filterNotNull().filter(String::isNotBlank).joinToString(" · ").ifBlank { "Course material ${index + 1}" }
             val postedAt = cells[3].select("div.mt-1 span").getOrNull(1)?.text()?.let { VtopDateParser.dateAndTime(it, "12:00 AM") }
@@ -89,15 +89,17 @@ class CourseMaterialParser {
     private fun parseLegacyMaterials(doc: org.jsoup.nodes.Document, courseCode: String) =
         doc.select("table tbody tr").mapIndexedNotNull { index, row ->
             val cells = row.select("td")
-            val control = row.select("a,button,input").firstOrNull { element ->
-                listOf(element.attr("href"), element.attr("onclick"), element.attr("data-url"))
-                    .any { it.contains("download", true) || it.contains("material", true) }
-            }
+            val (control, path) = row.select("a,button,input").firstNotNullOfOrNull { element ->
+                val fileId = element.attr("data-fileid").trim()
+                val action = if (fileId.isNotEmpty()) "fileId:$fileId" else {
+                    listOf(element.attr("href"), element.attr("data-url"), element.attr("onclick"))
+                        .firstOrNull { it.contains("download", true) || it.contains("material", true) }
+                }
+                action?.let { element to it }
+            } ?: return@mapIndexedNotNull null
             val title = cells.firstOrNull { it.text().isNotBlank() }?.text().orEmpty()
-            if (control == null && title.isBlank()) null else {
-                val path = control?.attr("href").orEmpty().ifBlank { control?.attr("onclick").orEmpty() }.ifBlank { control?.attr("data-url").orEmpty() }
-                CourseMaterialRecord(stable("$courseCode-$index-$title-$path"), courseCode, title.ifBlank { control?.text().orEmpty() }, control?.attr("download").orEmpty().ifBlank { control?.text().orEmpty() }, path, null)
-            }
+            CourseMaterialRecord(stable("$courseCode-$index-$title-$path"), courseCode,
+                title.ifBlank { control.text() }, control.attr("download").ifBlank { control.text() }, path, null)
         }
 }
 
