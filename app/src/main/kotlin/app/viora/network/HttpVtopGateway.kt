@@ -55,9 +55,19 @@ class HttpVtopGateway(
     @Volatile private var pendingLoginChallenge: LoginChallenge? = null
 
     override suspend fun sessionState(): SessionState = withContext(Dispatchers.IO) {
-        val html = get(INIT_PAGE)
-        updateTokens(html)
-        if (isAuthenticated(html)) SessionState.Active else SessionState.Missing
+        val response = executeDocument(Request.Builder().url(INIT_PAGE).build())
+        val document = Jsoup.parse(response.html)
+        when {
+            response.requiresUserAction(document) -> SessionState.VerificationRequired
+            isAuthenticated(response.html) -> {
+                updateTokens(response.html)
+                SessionState.Active
+            }
+            VtopDocument.isAuthenticationPage(document) ||
+                response.url.encodedPath in setOf("/vtop/login", "/vtop/open/page") -> SessionState.Missing
+            // A maintenance page must not replace the current session with a fresh sign-in.
+            else -> throw IOException("VTOP returned an unrecognized session page")
+        }
     }
 
     override suspend fun login(username: String, password: CharArray): SessionState = withContext(Dispatchers.IO) {
@@ -300,7 +310,6 @@ class HttpVtopGateway(
             val id = authorizedId ?: throw IOException("VTOP did not provide an authorized student ID")
             val body = FormBody.Builder().add("_csrf", token).add("authorizedID", id).add("fileId", fileId).build()
             return@withContext client.newCall(Request.Builder().url(COURSE_MATERIAL_DOWNLOAD).post(body).build()).execute().use { response ->
-                if (response.code == 404) throw AuthenticationException()
                 if (!response.isSuccessful) throw VtopHttpException(response.code)
                 response.body.bytes().also {
                     require(it.size <= MAX_MATERIAL_BYTES) { "Course material is too large" }
@@ -502,19 +511,27 @@ class HttpVtopGateway(
         return html
     }
 
-    private fun execute(request: Request): String = executeDocument(request).html
+    private fun HttpDocument.requiresUserAction(document: org.jsoup.nodes.Document): Boolean =
+        isRecaptchaPage(html, document) || VtopDocument.requiresVerification(document) ||
+            isMandatoryAction(url.encodedPath) ||
+            document.select("form[action]").any { isMandatoryAction(it.attr("action")) }
+
+    private fun execute(request: Request): String {
+        val response = executeDocument(request)
+        if (request.method == "POST" && request.url.toString() != SETUP_PAGE &&
+            response.requiresUserAction(Jsoup.parse(response.html))) {
+            throw AuthenticationException(verificationRequired = true)
+        }
+        return response.html
+    }
 
     private fun executeDocument(
         request: Request,
         transport: OkHttpClient = client,
         allowRedirect: Boolean = false,
     ): HttpDocument = transport.newCall(request).execute().use { response ->
-        if (response.code == 404) {
-            cookieJar.clear()
-            csrf = null
-            authorizedId = null
-            throw AuthenticationException()
-        }
+        // A missing resource is not evidence of an expired account session.
+        if (response.code == 401) throw AuthenticationException()
         if (!response.isSuccessful && !(allowRedirect && response.code in 300..399)) throw VtopHttpException(response.code)
         HttpDocument(response.body.string(), response.request.url)
     }
@@ -596,7 +613,7 @@ private fun ByteArray.looksLikeHtml(): Boolean {
     return prefix.startsWith("<!doctype html") || prefix.startsWith("<html")
 }
 
-class AuthenticationException : IOException("VTOP authentication is required")
+class AuthenticationException(val verificationRequired: Boolean = false) : IOException("VTOP authentication is required")
 
 /** Contains only an HTTP status, never response bodies or request data. */
 class VtopHttpException(val statusCode: Int) : IOException("VTOP returned HTTP $statusCode")
