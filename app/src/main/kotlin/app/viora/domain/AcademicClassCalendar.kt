@@ -37,7 +37,7 @@ fun semesterInstructionStart(calendar: List<ExamCalendarDate>): LocalDate? =
 internal fun confirmedInstructionStart(semesterName: String?): LocalDate? {
     val normalized = semesterName.orEmpty().lowercase().replace(Regex("[^a-z0-9]"), "")
     return LocalDate.of(2026, 12, 2).takeIf {
-        normalized in setOf("wintersemester202627", "wintersemester20262027", "winter202627", "winter20262027")
+        normalized.matches(Regex("""winter(?:semester|sem)?2026(?:20)?27"""))
     }
 }
 

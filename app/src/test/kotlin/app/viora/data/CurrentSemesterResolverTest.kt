@@ -76,6 +76,49 @@ class CurrentSemesterResolverTest {
         assertEquals(fall.id, resolver.resolve(listOf(fall, winter), emptySet(), null).selectedId)
     }
 
+    @Test fun `a closed fall FAT does not force winter before the program preload day`() = runTest {
+        val start = LocalDate.of(2026, 12, 9)
+        val calendars = mapOf(
+            fall.id to listOf(AcademicCalendarRecord("fat", start.minusWeeks(2), "FAT examinations conclude", "Exam day")),
+            winter.id to listOf(AcademicCalendarRecord("start", start, "Commencement of classes", "Instructional Day")),
+        )
+        val options = listOf(fall, winter)
+        suspend fun select(daysBefore: Long) = resolverOn(start.minusDays(daysBefore), calendars)
+            .resolve(options, setOf(fall.id), fall.id).selectedId
+        assertEquals(fall.id, select(2))
+        assertEquals(winter.id, select(1))
+        assertEquals(winter.id, select(0))
+    }
+
+    @Test fun `a cache multiple terms behind skips an already completed fall`() = runTest {
+        val previous = SemesterOption("past", "Winter Semester 2025-26")
+        val calendars = mapOf(fall.id to listOf(
+            AcademicCalendarRecord("start", LocalDate.of(2026, 7, 1), "Commencement of classes", "Instructional Day"),
+            AcademicCalendarRecord("end", LocalDate.of(2026, 11, 28), "FAT examinations conclude", "Exam day"),
+        ))
+        val resolver = resolverOn(LocalDate.of(2026, 12, 17), calendars)
+        val result = resolver.resolve(listOf(fall, winter, previous), setOf(previous.id), previous.id)
+        assertEquals(winter.id, result.selectedId)
+        assertTrue(result.rolloverDetected)
+    }
+
+    @Test fun `nonstandard course and campus labels are not treated as regular winter`() = runTest {
+        val resolver = resolverOn(LocalDate.of(2026, 12, 17))
+        val other = winter.copy(name = "Winter Semester 2026-27 - special campus")
+        assertEquals(fall.id, resolver.resolve(listOf(fall, other), setOf(fall.id), fall.id).selectedId)
+    }
+
+    @Test fun `short Winter Sem labels keep the user's VTOP identifier`() = runTest {
+        val parsed = app.viora.parser.SemesterParser().parse(
+            """<select name="semesterSubId">
+                <option value="old">Fall Semester 2026-27</option>
+                <option value="actual-id">WINTER SEM 2026–27</option>
+            </select>""",
+        ) as app.viora.parser.ParseResult.Success
+        val resolver = resolverOn(LocalDate.of(2026, 12, 17))
+        assertEquals("actual-id", resolver.resolve(parsed.value, setOf("old"), "old").selectedId)
+    }
+
     @Test fun `selects a term starting tomorrow when the saved calendar has no FAT closing marker`() = runTest {
         val unused = Proxy.newProxyInstance(VtopGateway::class.java.classLoader, arrayOf(VtopGateway::class.java)) { _, _, _ ->
             error("Unexpected gateway call")

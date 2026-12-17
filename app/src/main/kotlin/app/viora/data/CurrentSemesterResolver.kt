@@ -64,22 +64,21 @@ class CurrentSemesterResolver(
             val fatEnd = programFatCompletionMillis(exams, calendar, zone)
             if (fatEnd != null && now < fatEnd) return SemesterSelection(savedId, false)
 
-            val upcomingStarted = ordered.take(savedIndex).asReversed().firstOrNull { option ->
-                val candidateCalendar = calendar(option.id).orEmpty()
-                val begins = semesterInstructionStart(candidateCalendar) ?: confirmedInstructionStart(option.name)
-                begins != null && !begins.isAfter(today.plusDays(1))
-            }
-            if (upcomingStarted != null) return SemesterSelection(upcomingStarted.id, true)
-            if (fatEnd == null) return SemesterSelection(savedId, false)
+            var fallback: String? = null
+            for (option in ordered.take(savedIndex)) {
+                val candidate = calendar(option.id).orEmpty()
+                val candidateEnd = programFatCompletionMillis(emptyList(), candidate, zone)
+                if (candidateEnd != null && now >= candidateEnd) continue
 
-            // VTOP lists newer terms ahead of the saved term. Skip an
-            // intervening term only if its FAT is already known to be over.
-            for (option in ordered.take(savedIndex).asReversed()) {
-                val candidateCalendar = calendar(option.id).orEmpty()
-                val candidateEnd = programFatCompletionMillis(emptyList(), candidateCalendar, zone)
-                if (candidateEnd == null || now < candidateEnd) return SemesterSelection(option.id, true)
+                val confirmed = confirmedInstructionStart(option.name)
+                val begins = semesterInstructionStart(candidate) ?: confirmed
+                if (begins != null && begins <= today.plusDays(1)) return SemesterSelection(option.id, true)
+
+                // Preserve the nearest post-FAT fallback for unknown terms,
+                // but don't preload a confirmed Winter term more than a day early.
+                if (fatEnd != null) fallback = option.id.takeIf { confirmed == null }
             }
-            return SemesterSelection(savedId, false)
+            return SemesterSelection(fallback ?: savedId, fallback != null)
         }
 
         // On first setup use the latest term that has started, while
