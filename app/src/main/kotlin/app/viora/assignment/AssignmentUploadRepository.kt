@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.OpenableColumns
 import app.viora.data.DigitalAssignmentRepository
+import app.viora.domain.isAssignmentSubmitted
 import app.viora.network.VtopGateway
 import app.viora.network.accepts
 import kotlinx.coroutines.CancellationException
@@ -16,13 +17,21 @@ class AssignmentUploadRepository(
     private val gateway: VtopGateway,
     private val assignments: DigitalAssignmentRepository,
 ) {
-    suspend fun upload(semesterId: String, assignmentId: String, uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun reviewName(uri: Uri): String = withContext(Dispatchers.IO) { sanitizeFileName(displayName(uri)) }
+
+    suspend fun upload(
+        semesterId: String,
+        assignmentId: String,
+        uri: Uri,
+        fileName: String,
+        replacing: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val before = gateway.digitalAssignments(semesterId).singleOrNull { it.id == assignmentId }
                 ?: throw UploadFormUnavailable()
             val locator = before.uploadLocator ?: throw UploadFormUnavailable()
+            if (isAssignmentSubmitted(before.status, before.lastUpload) != replacing) throw UploadFormUnavailable()
             val mimeType = contentResolver.getType(uri)?.trim().orEmpty().ifBlank { "application/octet-stream" }
-            val fileName = displayName(uri)
             require(locator.accepts(mimeType, fileName)) { "VTOP does not accept this file type for the assessment" }
             val upload = contentResolver.openInputStream(uri)?.use { input ->
                 AssignmentUploadFile.read(input, fileName, mimeType, locator.maxBytes)

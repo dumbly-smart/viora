@@ -112,9 +112,13 @@ program.
   holiday/day-order rules, adds exams and assignment deadlines, and supports
   explicit Android-calendar export, ICS export/share, and transactional ICS
   import. Imported rows are local, visibly labelled, and never synced to VTOP.
-- Assessment uploads use Android's document picker, read one capped file, and
-  submit only to a fresh multipart action parsed from authenticated VTOP HTML.
-  Upload form secrets are never stored in Room; success refreshes assignments.
+- Android's document picker stages one file. Sending or replacing it requires
+  explicit confirmation of the assessment and sanitized filename. Viora posts
+  once to an unambiguous, current VTOP multipart form. The lower of 10 MiB and
+  the advertised byte limit applies. Upload form secrets never enter Room.
+  A fresh matching submission or changed upload evidence confirms the write;
+  otherwise check VTOP before retrying. Shared JavaScript-only dialogs and
+  separate Moodle sites are not native VTOP forms.
 - Marks and grades refresh independently. A valid marks snapshot commits even
   when the grades/CGPA path fails, while the combined resource state reports
   the partial error and preserves the prior grade cache.

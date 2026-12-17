@@ -175,13 +175,12 @@ class MainActivity : ComponentActivity() {
     private val openIcsDocument = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri -> uri?.let(model::importCalendarIcs) }
-    private var pendingAssignmentUploadId: String? = null
     private val assignmentDocument = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        val assignmentId = pendingAssignmentUploadId
-        pendingAssignmentUploadId = null
-        if (uri != null && assignmentId != null) model.uploadAssignment(assignmentId, uri)
+    ) { uri -> model.reviewAssignmentFile(uri) }
+
+    private fun chooseAssessmentFile(assignment: AssignmentUi) {
+        if (model.beginAssignmentUpload(assignment)) assignmentDocument.launch(arrayOf("*/*"))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -206,7 +205,10 @@ class MainActivity : ComponentActivity() {
                     state.activeSemester?.let { graph.reminders.schedule(it.id) }
                 }
                 if (state.configured) {
-                    Dashboard(state, model::refresh, model::selectSemester, model::beginReauthentication, model::logout, model::setDeadlineNotifications, model::setExamNotifications, model::openMaterial, model::downloadMaterial, model::downloadMaterials, { assignment -> pendingAssignmentUploadId = assignment.id; assignmentDocument.launch(arrayOf("*/*")) }, model::setSearchQuery, model::setQuietHours, model::setSyncHours, model::refreshDiagnostics, model::clearDownloads, model::clearAcademicCache, model::shareTimetableQr, model::markClass, ::requestDeviceCalendarExport, { createIcsDocument.launch("viora-timetable.ics") }, { openIcsDocument.launch(arrayOf("text/calendar", "text/*", "application/octet-stream")) }, model::shareCalendarIcs, notificationDestination.value, model::selectCalendarGroup)
+                    state.assignmentReview?.let { review ->
+                        AssignmentUploadDialog(review, model::confirmAssignmentUpload, model::cancelAssignmentUpload)
+                    }
+                    Dashboard(state, model::refresh, model::selectSemester, model::beginReauthentication, model::logout, model::setDeadlineNotifications, model::setExamNotifications, model::openMaterial, model::downloadMaterial, model::downloadMaterials, ::chooseAssessmentFile, model::setSearchQuery, model::setQuietHours, model::setSyncHours, model::refreshDiagnostics, model::clearDownloads, model::clearAcademicCache, model::shareTimetableQr, model::markClass, ::requestDeviceCalendarExport, { createIcsDocument.launch("viora-timetable.ics") }, { openIcsDocument.launch(arrayOf("text/calendar", "text/*", "application/octet-stream")) }, model::shareCalendarIcs, notificationDestination.value, model::selectCalendarGroup)
                 } else {
                     SetupScreen(
                         state = SetupState(
@@ -1422,14 +1424,39 @@ private fun ClassMessageCard(message: app.viora.database.ClassMessageEntity) {
 }
 
 @Composable
+internal fun AssignmentUploadDialog(review: AssignmentReview, confirm: () -> Unit, cancel: () -> Unit) {
+    val assignment = review.assignment
+    val replace = isAssignmentSubmitted(assignment.status, assignment.lastUpload)
+    AlertDialog(
+        onDismissRequest = cancel,
+        title = { Text(if (replace) "Replace your submission?" else "Submit this file?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${assignment.courseCode} · ${assignment.title}")
+                Text(review.fileName, fontWeight = FontWeight.Bold)
+                Text("Due ${assignment.dueEpochMillis.asAcademicTime("date unavailable")}")
+                if (replace) Text("This will replace the file already on VTOP.")
+            }
+        },
+        confirmButton = { TextButton(onClick = confirm) { Text(if (replace) "Replace on VTOP" else "Submit to VTOP") } },
+        dismissButton = { TextButton(onClick = cancel) { Text("Cancel") } },
+    )
+}
+
+@Composable
 private fun AssignmentUploadAction(
     assignment: AssignmentUi,
     submitted: Boolean,
     state: VioraUiState,
     uploadAssignment: (AssignmentUi) -> Unit,
 ) {
-    Button(onClick = { uploadAssignment(assignment) }, enabled = state.uploadingAssignmentId == null) {
-        Text(if (state.uploadingAssignmentId == assignment.id) "Uploading…" else if (submitted) "Replace submission" else "Submit file")
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Button(onClick = { uploadAssignment(assignment) }, enabled = state.uploadingAssignmentId == null) {
+            Text(if (state.uploadingAssignmentId == assignment.id) "Uploading…" else if (submitted) "Replace submission" else "Submit file")
+        }
+        if (state.confirmedAssignmentId == assignment.id) {
+            Text("VTOP confirmed your submission.", color = VioraSuccess, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
     }
 }
 

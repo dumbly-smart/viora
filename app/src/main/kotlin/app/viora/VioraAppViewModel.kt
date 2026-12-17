@@ -5,6 +5,9 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import app.viora.assignment.UploadFormUnavailable
+import app.viora.assignment.UploadNotConfirmed
+import app.viora.domain.isAssignmentSubmitted
 import app.viora.auth.SessionResolution
 import app.viora.database.SlotWithCourse
 import app.viora.database.SyncResourceEntity
@@ -50,6 +53,8 @@ data class VioraUiState(
     val syncMessage: String? = null,
     val error: String? = null,
     val uploadingAssignmentId: String? = null,
+    val assignmentReview: AssignmentReview? = null,
+    val confirmedAssignmentId: String? = null,
     val captchaImageDataUri: String? = null,
     val captchaAnswer: String = "",
     val semesters: List<SemesterOption> = emptyList(),
@@ -120,6 +125,8 @@ data class AttendanceUi(
     val recoveryBlocks: Int,
 )
 
+data class AssignmentReview(val assignment: AssignmentUi, val fileName: String)
+
 data class AssignmentUi(
     val id: String,
     val courseCode: String,
@@ -154,6 +161,9 @@ class VioraAppViewModel(
     private var timetableObservation: Job? = null
     private var attendanceObservation: Job? = null
     private var assignmentObservation: Job? = null
+    private var uploadTarget: Pair<String, AssignmentUi>? = null
+    private var uploadUri: Uri? = null
+    private var uploadJob: Job? = null
     private var examObservation: Job? = null
     private var resultsObservation: Job? = null
     private var extrasObservation: Job? = null
@@ -348,6 +358,8 @@ class VioraAppViewModel(
     }
 
     fun beginReauthentication() {
+        if (uploadJob?.isActive == true) return
+        cancelAssignmentUpload()
         scheduler.cancelRecovery()
         foregroundSyncJob?.cancel()
         mutableState.update { it.copy(configured = false, loading = false, password = "", error = null, captchaImageDataUri = null, captchaAnswer = "") }
@@ -356,10 +368,13 @@ class VioraAppViewModel(
         if (signingOut) return
         signingOut = true
         scheduler.cancelRecovery()
+        cancelAssignmentUpload()
+        uploadJob?.cancel()
         foregroundSyncJob?.cancel()
         viewModelScope.launch {
             try {
                 foregroundSyncJob?.join()
+                uploadJob?.join()
                 graph.materialManager.clearDownloads()
                 graph.account.eraseVioraAccount()
                 mutableState.value = VioraUiState()
@@ -384,28 +399,72 @@ class VioraAppViewModel(
         mutableState.update { it.copy(quietHours = enabled) }
         state.value.activeSemester?.let { semester -> viewModelScope.launch { graph.reminders.schedule(semester.id) } }
     }
-    fun uploadAssignment(assignmentId: String, uri: Uri) {
-        val assignment = state.value.assignments.firstOrNull { it.id == assignmentId }
-        if (assignment?.dueEpochMillis == null || assignment.dueEpochMillis <= System.currentTimeMillis()) {
-            mutableState.update { it.copy(error = "This assessment is no longer open for submission") }
+    fun beginAssignmentUpload(assignment: AssignmentUi): Boolean {
+        val semester = state.value.activeSemester ?: return false
+        if (signingOut || uploadJob?.isActive == true || uploadTarget != null) return false
+        uploadTarget = semester.id to assignment
+        mutableState.update { it.copy(confirmedAssignmentId = null, error = null) }
+        return true
+    }
+
+    fun cancelAssignmentUpload() {
+        uploadTarget = null
+        uploadUri = null
+        mutableState.update { it.copy(assignmentReview = null) }
+    }
+
+    fun reviewAssignmentFile(uri: Uri?) {
+        val target = uploadTarget ?: return
+        if (uri == null) return cancelAssignmentUpload()
+        viewModelScope.launch {
+            val name = graph.assignmentUploads.reviewName(uri)
+            if (uploadTarget !== target) return@launch
+            uploadUri = uri
+            mutableState.update { it.copy(assignmentReview = AssignmentReview(target.second, name)) }
+        }
+    }
+
+    fun confirmAssignmentUpload() {
+        val (semesterId, assignment) = uploadTarget ?: return
+        val uri = uploadUri ?: return
+        val review = state.value.assignmentReview ?: return
+        cancelAssignmentUpload() // Consume this decision exactly once.
+        if (signingOut || uploadJob?.isActive == true) return
+        if (state.value.activeSemester?.id != semesterId || assignment !in state.value.assignments ||
+            assignment.dueEpochMillis == null || assignment.dueEpochMillis <= System.currentTimeMillis()
+        ) {
+            mutableState.update { it.copy(error = "This assessment changed or closed. Review it again before submitting.") }
             return
         }
-        mutableState.update { it.copy(uploadingAssignmentId = assignmentId, error = null) }
-        viewModelScope.launch {
-            val semester = state.value.activeSemester
-            val result = if (semester == null || graph.sessions.ensureActive() != SessionResolution.Ready) {
-                Result.failure(IllegalStateException("session unavailable"))
-            } else {
-                graph.assignmentUploads.upload(semester.id, assignmentId, uri)
+        mutableState.update { it.copy(uploadingAssignmentId = assignment.id, error = null) }
+        uploadJob = viewModelScope.launch {
+            val result = runCatching {
+                if (state.value.reauthRequired || graph.sessions.ensureActive() != SessionResolution.Ready) {
+                    throw AuthenticationException()
+                }
+                check(!signingOut && state.value.activeSemester?.id == semesterId)
+                graph.assignmentUploads.upload(
+                    semesterId, assignment.id, uri, review.fileName,
+                    isAssignmentSubmitted(assignment.status, assignment.lastUpload),
+                ).getOrThrow()
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (signingOut) return@launch
+            val message = when (result.exceptionOrNull()) {
+                null -> null
+                is AuthenticationException -> "VTOP is not ready. Sync or finish verification before submitting."
+                is UploadFormUnavailable -> "VTOP has no matching open upload form. Check this assessment on VTOP."
+                is UploadNotConfirmed -> "VTOP did not confirm this upload. Check the submission on VTOP before trying again."
+                is IllegalArgumentException -> "Check the file type, size (up to 10 MiB or VTOP’s lower limit), and that the file is not empty."
+                else -> "Could not prepare the upload. Check the file and your connection."
             }
-            if (result.isSuccess && semester != null) graph.reminders.schedule(semester.id)
             mutableState.update {
                 it.copy(
                     uploadingAssignmentId = null,
-                    syncMessage = if (result.isSuccess) "Assessment uploaded and refreshed" else it.syncMessage,
-                    error = if (result.isFailure) "Could not upload the assessment. Cached assignments were not changed." else null,
+                    confirmedAssignmentId = assignment.id.takeIf { result.isSuccess },
+                    error = message,
                 )
             }
+            if (result.isSuccess) graph.reminders.schedule(semesterId)
         }
     }
     fun setSyncHours(hours: Int) { val safe = hours.coerceIn(1, 24); graph.settings.edit().putInt("sync_hours", safe).apply(); scheduler.schedule(safe.toLong()); mutableState.update { it.copy(syncHours = safe) }; refreshDiagnostics() }

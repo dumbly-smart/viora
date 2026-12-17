@@ -269,6 +269,31 @@ class CourseDetailScreenTest {
     }
 
     @Test
+    fun uploadReviewNamesTheFileAndRequiresAnExplicitDecision() {
+        val assignment = AssignmentUi("task", "TEST101", "Synthetic lab", System.currentTimeMillis() + 100000, "Submitted")
+        var submissions = 0
+        var cancellations = 0
+        compose.setContent {
+            VioraTheme {
+                AssignmentUploadDialog(
+                    AssignmentReview(assignment, "solution.pdf"),
+                    confirm = { submissions++ },
+                    cancel = { cancellations++ },
+                )
+            }
+        }
+        compose.onNodeWithText("solution.pdf", substring = true).assertExists()
+        compose.onNodeWithText("Synthetic lab", substring = true).assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle {
+            assertEquals(1, cancellations)
+            assertEquals(0, submissions)
+        }
+        compose.onNodeWithText("Replace on VTOP").performClick()
+        compose.runOnIdle { assertEquals(1, submissions) }
+    }
+
+    @Test
     fun assessmentDetailOffersSubmitOrReplacementOnlyBeforeDeadline() {
         val now = System.currentTimeMillis()
         var uploaded = ""
