@@ -32,15 +32,18 @@ class AssignmentUploadTransportTest {
     private var posted = ""
     private var oneShot = false
 
-    private fun gateway(html: String = table, responseCode: Int = 200): HttpVtopGateway {
+    private fun gateway(html: String = table, responseCode: Int = 200, brokenSecondSubject: Boolean = false): HttpVtopGateway {
+        var subjectCount = 0
         val interceptor = Interceptor { chain ->
             val request = chain.request()
             var code = 200
             val reply = when (request.url.encodedPath) {
                 "/vtop/init/page" -> "<input name='_csrf' value='test-token'><input name='authorizedID' value='SYNTHETIC'>"
-                "/vtop/examinations/doDigitalAssignment" ->
-                    "<table><tr class='tableContent'><td>1</td><td>CLASS</td><td>SYN101</td><td>Synthetic</td><td>Lab</td></tr></table>"
-                "/vtop/examinations/processDigitalAssignment" -> html
+                "/vtop/examinations/doDigitalAssignment" -> {
+                    val row = "<tr class='tableContent'><td>1</td><td>CLASS</td><td>SYN101</td><td>Synthetic</td><td>Lab</td></tr>"
+                    "<table>" + row + (if (brokenSecondSubject) row.replace("CLASS", "SECOND") else "") + "</table>"
+                }
+                "/vtop/examinations/processDigitalAssignment" -> if (subjectCount++ == 0) html else "<input type=password>"
                 "/vtop/examinations/submit" -> {
                     posts++
                     val body = requireNotNull(request.body)
@@ -89,6 +92,12 @@ class AssignmentUploadTransportTest {
         val expired = table.replace("2099", "2001")
         val expiredId = (DigitalAssignmentParser().parseDetails(expired, subject) as ParseResult.Success).value.single().id
         assertTrue(runCatching { gateway(expired).uploadDigitalAssignment("term", expiredId, "answer.pdf", "application/pdf", byteArrayOf(1)) }.isFailure)
+        assertEquals(0, posts)
+    }
+
+    @Test fun `a missing subject response cannot silently clear the other cached assignments`() = runTest {
+        val result = runCatching { gateway(brokenSecondSubject = true).digitalAssignments("term") }
+        assertTrue(result.exceptionOrNull() is AuthenticationException)
         assertEquals(0, posts)
     }
 }

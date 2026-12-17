@@ -165,23 +165,19 @@ class HttpVtopGateway(
         val id = authorizedId ?: throw IOException("VTOP did not provide an authorized student ID")
         val subjectsHtml = execute(Request.Builder().url(DA_PAGE).post(academicBody(token, id, semesterId)).build())
         val subjects = assignmentParser.parseSubjects(subjectsHtml).valueOrThrow()
-        val attempts = subjects.map { subject ->
-            runCatching {
-                val body = FormBody.Builder()
-                    .add("_csrf", token)
-                    .add("authorizedID", id)
-                    .add("classId", subject.classId)
-                    .add("x", System.currentTimeMillis().toString())
-                    .build()
-                assignmentParser.parseDetails(
-                    execute(Request.Builder().url(DA_PROCESS).post(body).build()),
-                    subject,
-                ).valueOrThrow()
-            }
-        }
-        val records = attempts.mapNotNull { it.getOrNull() }.flatten().distinctBy(DigitalAssignmentRecord::id)
-        if (subjects.isNotEmpty() && attempts.none { it.isSuccess }) throw attempts.first().exceptionOrNull() ?: IOException("DA details could not be fetched")
-        records
+        // Replacing Room with a partial list would erase the missing subjects' submissions.
+        subjects.flatMap { subject ->
+            val body = FormBody.Builder()
+                .add("_csrf", token)
+                .add("authorizedID", id)
+                .add("classId", subject.classId)
+                .add("x", System.currentTimeMillis().toString())
+                .build()
+            assignmentParser.parseDetails(
+                execute(Request.Builder().url(DA_PROCESS).post(body).build()),
+                subject,
+            ).valueOrThrow()
+        }.distinctBy(DigitalAssignmentRecord::id)
     }
 
     override suspend fun uploadDigitalAssignment(

@@ -21,6 +21,12 @@ class DigitalAssignmentParser {
             if (classId.isBlank() || code.isBlank() || title.isBlank()) null
             else DigitalAssignmentSubject(classId, code, title)
         }.distinctBy(DigitalAssignmentSubject::classId)
+        if (subjects.isEmpty() && document.select("table").none { table ->
+                val headers = table.select("thead th, thead td, tr.tableHeader td, tr.tableHeader th")
+                    .map { normalize(it.text()) }
+                "course code" in headers && ("class id" in headers || "class number" in headers)
+            }
+        ) return ParseResult.InvalidDocument("Digital assignment subject table was not found")
         return ParseResult.Success(subjects)
     }
 

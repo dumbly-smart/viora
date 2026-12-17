@@ -131,4 +131,11 @@ class DigitalAssignmentParserTest {
         val result = DigitalAssignmentParser().parseDetails("<input type=password>$html", DigitalAssignmentSubject("CLASS", "SYN101", "Synthetic"))
         assertEquals(ParseResult.AuthenticationRequired, result)
     }
+
+    @Test fun `distinguishes an empty assignment subject table from a broken response`() {
+        val parser = DigitalAssignmentParser()
+        val empty = "<table><thead><tr><th>Class ID</th><th>Course Code</th></tr></thead><tbody></tbody></table>"
+        assertEquals(0, (parser.parseSubjects(empty) as ParseResult.Success).value.size)
+        assertEquals(true, parser.parseSubjects("<p>Temporary error</p>") is ParseResult.InvalidDocument)
+    }
 }
