@@ -24,6 +24,8 @@ import okhttp3.Cookie
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.MultipartBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -189,15 +191,30 @@ class HttpVtopGateway(
         mimeType: String,
         bytes: ByteArray,
     ) = withContext(Dispatchers.IO) {
-        require(bytes.size <= 10 * 1024 * 1024) { "The selected assessment file is too large" }
-        val locator = requireAssignmentUploadLocator(digitalAssignments(semesterId), assignmentId)
+        require(bytes.isNotEmpty() && bytes.size <= 10 * 1024 * 1024) { "Invalid assessment file size" }
+        val records = digitalAssignments(semesterId)
+        val locator = requireAssignmentUploadLocator(records, assignmentId)
+        val due = records.single { it.id == assignmentId }.dueAt
+        require(due != null && due.isAfter(java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")))) {
+            "VTOP did not provide an open assessment deadline"
+        }
         require(locator.accepts(mimeType, fileName)) { "VTOP does not accept this file type for the assessment" }
         locator.maxBytes?.let { maximum -> require(bytes.size.toLong() <= maximum) { "The selected assessment file is too large" } }
-        val body = MultipartBody.Builder().setType(MultipartBody.FORM).apply {
+        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM).apply {
             locator.fields.forEach { (name, value) -> addFormDataPart(name, value) }
+            if ("_csrf" !in locator.fields) addFormDataPart("_csrf", currentToken())
             addFormDataPart(locator.fileField, fileName, bytes.toRequestBody(mimeType.toMediaTypeOrNull()))
         }.build()
-        val html = execute(Request.Builder().url(resolveAssignmentUploadAction(locator.requestPath)).post(body).build())
+        // Never replay a student submission, even after a redirect or a lost response.
+        val body = object : RequestBody() {
+            override fun contentType() = multipart.contentType()
+            override fun contentLength() = multipart.contentLength()
+            override fun writeTo(sink: BufferedSink) = multipart.writeTo(sink)
+            override fun isOneShot() = true
+        }
+        val request = Request.Builder().url(resolveAssignmentUploadAction(locator.requestPath)).post(body).build()
+        val transport = client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build()
+        val html = executeDocument(request, transport).html
         if (VtopDocument.isAuthenticationPage(Jsoup.parse(html))) throw AuthenticationException()
     }
 
