@@ -24,6 +24,7 @@ class CourseMaterialDownloadTest {
         data: ByteArray = pdf,
         type: String = "application/octet-stream",
         disposition: String? = null,
+        status: Int = 200,
         onDownload: (Request) -> Unit = {},
     ): HttpVtopGateway {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
@@ -34,6 +35,7 @@ class CourseMaterialDownloadTest {
                 response.body(session.toResponseBody("text/html".toMediaType()))
             } else {
                 onDownload(request)
+                response.code(status)
                 if (disposition != null) response.header("Content-Disposition", disposition)
                 response.body(data.toResponseBody(type.toMediaType()))
             }
@@ -72,6 +74,25 @@ class CourseMaterialDownloadTest {
         val materials = (CourseMaterialParser().parse(html, "ABC") as ParseResult.Success).value
         assertEquals(listOf("downloadcoursematerial('42')", "downloadFile?fileId=43", "fileId:44"), materials.map { it.downloadPath })
         assertEquals(ParseResult.AuthenticationRequired, CourseMaterialParser().parse("<input type=password>", "ABC"))
+    }
+
+    @Test fun portalLoginPageIsAnAuthenticationErrorEvenIfDisguised() = runTest {
+        val failure = runCatching { gateway(page).downloadCourseFile("fileId:42") }.exceptionOrNull()
+        assertTrue(failure is AuthenticationException && !failure.verificationRequired)
+    }
+
+    @Test fun interactiveVerificationPageIsDistinctFromBadFiles() = runTest {
+        val challenge = """<div class="g-recaptcha" data-sitekey="synthetic"></div>""".toByteArray()
+        val failure = runCatching {
+            gateway(challenge, "text/html", status = 403).downloadCourseFile("fileId:42")
+        }.exceptionOrNull()
+        assertTrue(failure is AuthenticationException && failure.verificationRequired)
+    }
+
+    @Test fun unknownHtmlIsNotTreatedAsExpiredAuthentication() = runTest {
+        val badResponse = """<html><div>Temporarily unavailable</div></html>""".toByteArray()
+        val failure = runCatching { gateway(badResponse, "text/html").downloadCourseFile("fileId:42") }.exceptionOrNull()
+        assertTrue(failure is IOException && failure !is AuthenticationException)
     }
 
     @Test fun postRejectsDisguisedLoginPage() = runTest {
